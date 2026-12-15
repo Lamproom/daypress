@@ -4,24 +4,30 @@ on:
   push:
     branches: [main]
     # suite.toml stays checked: the platforms it claims are tested here.
-    paths-ignore:
-      - "**.md"
-      - "docs/assets/hero.*"
-      - "docs/assets/examples/**"
-      - "LICENSE"
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "docs/assets/suite.toml"
+      - "!LICENSE"
+      - "!AGENTS.md"
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/assets/hero.*"
-      - "docs/assets/examples/**"
-      - "LICENSE"
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "docs/assets/suite.toml"
+      - "!LICENSE"
+      - "!AGENTS.md"
 
 permissions:
   contents: read
 
+# A pull request's new push replaces its old run. On main every commit's run
+# finishes so a superseded push never cancels main and turns the CI badge red.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
