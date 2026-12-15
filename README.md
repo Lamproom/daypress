@@ -58,7 +58,7 @@ Runtime dependencies: `gtk4`, `gtk4-layer-shell`, `potrace`, `awww`, and a font 
 
 ```bash
 sudo pacman -S --needed gtk4 gtk4-layer-shell potrace awww ttf-liberation
-git clone https://github.com/NathanielInman/daypress.git ~/Sites/daypress
+git clone https://github.com/Lamproom/daypress.git ~/Sites/daypress
 cd ~/Sites/daypress
 cargo build --release --locked
 install -Dm755 target/release/daypress target/release/daypress-board -t ~/.local/bin/
@@ -67,7 +67,7 @@ install -Dm644 plates/* -t ~/.local/share/daypress/plates/
 daypress doctor
 ```
 
-Prebuilt Linux binaries for x86_64 and aarch64, with the plates, are on the [releases page](https://github.com/NathanielInman/daypress/releases).
+Prebuilt Linux binaries for x86_64 and aarch64, with the plates, are on the [releases page](https://github.com/Lamproom/daypress/releases).
 
 ---
 
