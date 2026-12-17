@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="Daypress animated overview">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills, with a dim leaf among its lamps. A click on the leaf opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the drawer and the desktop alike, and Pin turns the leaf amber with the word pin. The drawer closes and the view rises to the plate's card on the desktop.">
 </p>
 
 <p align="center">

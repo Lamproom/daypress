@@ -1,1016 +1,840 @@
-"""Build `docs/assets/hero.svg`: animated Waybar + daypress-board + real OKLCH botanical plates.
+#!/usr/bin/env python3
+"""Writes docs/assets/hero.svg: the README's animated hero.
 
-Everything above the panel marker is self-contained so
-`NathanielInman/dotfiles/docs/bar/apps.py` can import and render `daypress`
-directly via `draw_drawer(tab)`.
+A 19 second loop on the suite's desk, the same Tuesday afternoon every
+Lamproom hero shows (Tue Nov 10, 14:32), under the real waybar. A click on
+the leaf opens the Daypress drawer on Today, which previews the day's pick;
+Calendar opens on November, whose days rotate through the seasonal pool;
+a click on Dec shows the dated December almanac with Dec 1's plate, and
+Apply Today puts it on the desk: the wallpaper fades from the desk's own
+gradient to the yew, as awww fades it. Back on Today, Paper regrades the
+plate in OKLCH to Warm Paper, and Pin holds it, so the leaf reads "pin" in
+amber. The drawer closes and the camera rises to the plate's Species Info
+Card on the desk.
+
+The bar, the drawer's look and the desk come from dot-files' herokit
+(docs/bar/herokit, beside this checkout; DOT_FILES=<dir> points elsewhere):
+the bar is drawn from the real waybar config, the drawer's sizes and colors
+from bar-anchor's look.css and palette.rs and from this repo's
+crates/daypress-board/src/style.css. The drawer below is built widget for
+widget the way crates/daypress-board/src/drawer.rs builds it, and every
+plate (the drawer's previews and the wallpaper) is composed the way
+daypress-core's render.rs composes it, from the plates in plates/, so the
+hero and the app change together. dot-files' desktop tour runs the part
+above the panel mark to show this drawer in its own hero.
+
+Daypress makes the wallpaper, so this is the one hero whose wallpaper
+changes: it starts as the canonical desk's gradient and fades to the plate
+Apply Today renders.
+
+Pure CSS animation inside the SVG, so GitHub plays it in an <img>. With
+reduced motion it is a still of the open drawer on Today with the plate on
+the desk.
+
+    python3 docs/assets/hero.py
 """
 
-from pathlib import Path
+import datetime
 import math
+import os
 import re
 import sys
 import tomllib
+from pathlib import Path
 
-FONT = "JetBrains Mono, DejaVu Sans Mono, Menlo, Consolas, monospace"
-SERIF = "Georgia, 'Liberation Serif', 'DejaVu Serif', serif"
-SANS = "Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif"
+sys.dont_write_bytecode = True  # leave no __pycache__ in dot-files
+if "herokit" not in sys.modules:  # dot-files' build.py has it loaded already
+    sys.path.insert(0, os.path.join(os.environ.get("DOT_FILES", os.path.expanduser("~/Sites/dot-files")), "docs/bar"))
+import herokit as kit  # noqa: E402
+from herokit import ui  # noqa: E402
+from svgkit import Font, esc, subset_font  # noqa: E402
 
-BG0, BG1 = "#1d222b", "#141820"
-# The drawer's colors are bar-anchor's palette, shared by every drawer.
-PANEL, PANEL_LINE = "#1e2024", "#41464e"
-WELL, TILE, TILE_LINE, TILE_HOVER = "#15171a", "#2a2d32", "#33373d", "#33373d"
-FG, DIM, NAME = "#c5c8c6", "#9ea6b2", "#eceeed"
-FROST, GO, AMBER, CORAL, PURPLE, TEAL, RED = (
-    "#88c0d0", "#a3be8c", "#ebcb8b", "#d08770", "#b48ead", "#8fbcbb", "#ea858e"
-)
-PILL, PILL_LINE, PILL_ON = "#1c1f25", "#2d323b", "#2a303a"
-# The bar and the wallpaper's own card keep their colors.
-BRIGHT, BAR_FG, BAR_DIM = "#eceff4", "#d8dee9", "#616e88"
-BAR_PANEL, BAR_LINE = "#242830", "#3b4252"
+APP = Path(__file__).resolve().parents[2]
+PLATES = APP / "plates"
 
-ALT = (
-    "Daypress botanical vector wallpaper engine in Waybar: clicking the leaf "
-    "lamp opens the Daypress drawer above the bar across Today, Calendar, and "
-    "Catalog, cycles daily traced specimens, switches OKLCH themes from Nord "
-    "to Warm Paper, and pins the active plate with an amber bar lamp and tooltip."
-)
+# ---------------------------------------------------------------- the plates
+# daypress-core's render.rs and oklch.rs: a plate's traced fills are CSS
+# slots (--bg, --c0..), graded per theme in OKLCH, over the theme's ground,
+# with the matte and the Species Info Card on top.
 
-# ---------------------------------------------------------------- the panel
-# Shared coordinates (0, 0 at panel top-left), kept synced with daypress-board.
+ALMANAC = {p["id"]: p for p in tomllib.loads((PLATES / "almanac.toml").read_text(encoding="utf-8"))["plate"]}
+ORDER = list(ALMANAC)  # the catalog's order
+BY_SLOT = {p["day_slot"]: p for p in ALMANAC.values() if p.get("day_slot")}
+MAX_K = 16  # trace.rs
 
-DRAWER_W, PAD = 404, 14
-IW = DRAWER_W - 2 * PAD
-BODY_MAX = 556
-
-TABS = ["Today", "Calendar", "Catalog"]
-CAT_COLORS = {
-    "conifer": FROST,
-    "fern": GO,
-    "fungi": AMBER,
-    "cactus": TEAL,
-    "berry": CORAL,
-    "leaf": PURPLE,
-}
-
-PLATES_DIR = Path(__file__).resolve().parents[2] / "plates"
-USE_SYMBOLS = False
-PICS = [0]
+THEME_BGS = {"nord": "#1d222b", "nord0": "#2e3440", "gruvbox": "#282828", "catppuccin": "#1e1e2e",
+             "warm-paper": "#f4ede1"}
+PAPER_GROUND_L = 0.72  # oklch.rs: a ground lighter than this is a paper
 
 
-def _load_almanac():
-    data = tomllib.loads((PLATES_DIR / "almanac.toml").read_text(encoding="utf-8"))
-    return {p["id"]: p for p in data["plate"]}
-
-
-ALMANAC = _load_almanac()
-
-
-def esc(s):
-    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def tx(x, y, s, size=12, fill=FG, weight=400, anchor="start", attrs=""):
-    attrs = f" {attrs}" if attrs else ""
-    return (
-        f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{fill}" '
-        f'font-weight="{weight}" text-anchor="{anchor}"{attrs}>{esc(s)}</text>'
-    )
-
-
-def _srgb_to_lin(c):
+def _lin(c):
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
-def _lin_to_srgb(c):
+def _gam(c):
     c = max(0.0, min(1.0, c))
-    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+    return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
 
 
-def _parse_hex(hex_str):
-    s = hex_str.strip().lstrip("#")
-    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+def oklab(hex_str):
+    s = hex_str.lstrip("#")
+    r, g, b = (_lin(int(s[i:i + 2], 16) / 255) for i in (0, 2, 4))
+    lc = math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    mc = math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    sc = math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    return (0.2104542553 * lc + 0.7936177850 * mc - 0.0040720468 * sc,
+            1.9779984951 * lc - 2.4285922050 * mc + 0.4505937099 * sc,
+            0.0259040371 * lc + 0.7827717662 * mc - 0.8086757660 * sc)
 
 
-def _hex_to_oklab(hex_str):
-    r, g, b = (_srgb_to_lin(v / 255.0) for v in _parse_hex(hex_str))
-    l = math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-    m = math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-    s = math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-    return (
-        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
-    )
+def oklab_hex(lab):
+    cl, a, b = lab
+    lc = (cl + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    mc = (cl - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    sc = (cl - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    rgb = (4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc,
+           -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc,
+           -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc)
+    return "#" + "".join(f"{max(0, min(255, round(_gam(c) * 255))):02x}" for c in rgb)
 
 
-def _oklab_to_hex(ok):
-    cap_l, a, b = ok
-    l = (cap_l + 0.3963377774 * a + 0.2158037573 * b) ** 3
-    m = (cap_l - 0.1055613458 * a - 0.0638541728 * b) ** 3
-    s = (cap_l - 0.0894841775 * a - 1.2914855480 * b) ** 3
-    r = _lin_to_srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s)
-    g = _lin_to_srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s)
-    bl = _lin_to_srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
-    return "#{:02x}{:02x}{:02x}".format(
-        int(max(0, min(255, round(r * 255.0)))),
-        int(max(0, min(255, round(g * 255.0)))),
-        int(max(0, min(255, round(bl * 255.0)))),
-    )
-
-
-THEME_BGS = {
-    "nord": "#1d222b",
-    "nord0": "#2e3440",
-    "gruvbox": "#282828",
-    "catppuccin": "#1e1e2e",
-    "warm-paper": "#f4ede1",
-}
-
-
-def grade_hex(raw_hex, theme, embrace=0.90):
+def grade(raw, theme, embrace=0.90):
+    """oklch.rs grade_hex."""
     t = max(0.0, min(1.0, embrace))
     if theme == "raw":
-        return raw_hex
-    cap_l, a, b = _hex_to_oklab(raw_hex)
-    c = math.hypot(a, b)
-    h = math.atan2(b, a)
-
-    if theme == "warm-paper":
-        warm_shadow = _hex_to_oklab("#3b3028")
+        return raw
+    cl, a, b = oklab(raw)
+    c, h = math.hypot(a, b), math.atan2(b, a)
+    bg_l = oklab(THEME_BGS.get(theme, "#1d222b"))[0]
+    if bg_l > PAPER_GROUND_L:
+        ws = oklab("#3b3028")
         c2 = 0.115 * math.tanh(c / 0.16) if c > 0.001 else c
         a2, b2 = c2 * math.cos(h), c2 * math.sin(h)
-        w = max(0.0, min(1.0, (0.52 - cap_l) / 0.40)) * 0.20
-        l3 = cap_l + w * (warm_shadow[0] - cap_l)
-        a3 = a2 + w * (warm_shadow[1] - a2)
-        b3 = b2 + w * (warm_shadow[2] - b2)
+        w = max(0.0, min(1.0, (0.52 - cl) / 0.40)) * 0.20
+        l3 = cl + w * (ws[0] - cl)
         if l3 > 0.91 and c2 < 0.03:
             l3 = 0.89
-        return _oklab_to_hex((l3, a3, b3))
-
-    shadow_target = _hex_to_oklab({
-        "gruvbox": "#3c3836",
-        "catppuccin": "#313244",
-    }.get(theme, "#2e3440"))
-    snow_l = _hex_to_oklab("#d8dee9")[0]
-    bg_l = _hex_to_oklab(THEME_BGS.get(theme, "#1d222b"))[0]
+        return oklab_hex((l3, a2 + w * (ws[1] - a2), b2 + w * (ws[2] - b2)))
+    st = oklab({"gruvbox": "#3c3836", "catppuccin": "#313244"}.get(theme, "#2e3440"))
+    snow_l = oklab("#d8dee9")[0]
     floor_l = bg_l + 0.08
-
-    c_target = 0.088 * math.tanh(c / 0.145)
-    c2 = c + t * (c_target - c)
+    c2 = c + t * (0.088 * math.tanh(c / 0.145) - c)
     a2, b2 = c2 * math.cos(h), c2 * math.sin(h)
-
-    sw = max(0.0, min(1.0, (0.68 - cap_l) / 0.45)) * 0.32 * t
-    l3 = cap_l + sw * (shadow_target[0] - cap_l)
-    a3 = a2 + sw * (shadow_target[1] - a2)
-    b3 = b2 + sw * (shadow_target[2] - b2)
-
+    sw = max(0.0, min(1.0, (0.68 - cl) / 0.45)) * 0.32 * t
+    l3 = cl + sw * (st[0] - cl)
+    a3, b3 = a2 + sw * (st[1] - a2), b2 + sw * (st[2] - b2)
     if l3 < 0.55:
         u = max(0.0, min(1.0, (l3 - 0.15) / 0.40))
         l3 = floor_l + u * (0.55 - floor_l)
     if l3 > snow_l and c2 < 0.03:
         l3 += t * (snow_l - l3)
-    return _oklab_to_hex((l3, a3, b3))
+    return oklab_hex((l3, a3, b3))
 
 
-def wrap_two_lines(text, max_chars):
-    words = text.split()
-    if not words:
-        return ("", "")
-    line1, split_idx = "", len(words)
-    for idx, word in enumerate(words):
-        next_len = len(word) if not line1 else len(line1) + 1 + len(word)
-        if next_len > max_chars and line1:
-            split_idx = idx
-            break
-        line1 = f"{line1} {word}" if line1 else word
-    line2 = " ".join(words[split_idx:])
-    if len(line2) > max_chars + 4:
-        line2 = line2[:max_chars].rstrip() + "..."
-    return (line1, line2)
+def _art(pid):
+    """A plate's drawing as one <g>, its fills left as the CSS slots it
+    names, so each use of it grades it with custom properties."""
+    raw = (PLATES / f"{pid}.svg").read_text(encoding="utf-8")
+    vb = [float(v) for v in re.search(r'viewBox="([^"]+)"', raw).group(1).replace(",", " ").split()]
+    inner = raw[raw.find(">", raw.find("<svg")) + 1: raw.rfind("</svg>")]
+    inner = re.sub(r"<style>.*?</style>", "", inner, flags=re.S)
 
+    def tag(m):
+        attrs = m.group(2)
+        style = [f"{p}:var(--{v})" for p, v in re.findall(r'\b(fill|stroke)="var\(--(\w+)\)"', attrs)]
+        attrs = re.sub(r'\s*\b(fill|stroke)="var\(--\w+\)"', "", attrs)
+        return f"<{m.group(1)}{attrs}" + (f' style="{";".join(style)}"' if style else "") + m.group(3)
 
-def plate_layers(plate_id, theme="nord", embrace=0.90):
-    """Return (bg_hex, viewBox, inner_svg_groups) with OKLCH-graded literal hex fills."""
-    plate = ALMANAC[plate_id]
-    raw_svg = (PLATES_DIR / f"{plate_id}.svg").read_text(encoding="utf-8")
-    bg_hex = THEME_BGS.get(theme, plate["bg_hex"])
-    if theme == "raw":
-        bg_hex = plate["bg_hex"]
-
-    vb_m = re.search(r'viewBox="([^"]+)"', raw_svg)
-    viewbox = vb_m.group(1) if vb_m else "0 0 1376 768"
-
-    svg = raw_svg.replace("var(--bg)", bg_hex)
-    for col in plate["colors"]:
-        graded = grade_hex(col["hex"], theme, embrace)
-        svg = svg.replace(f"var(--{col['slot']})", graded)
-    svg = re.sub(r"var\(--c\d+\)", bg_hex, svg)
-
-    # Strip outer <svg>, background <rect>, and compact path whitespace
-    start = svg.find(">") + 1
-    end = svg.rfind("</svg>")
-    inner = svg[start:end] if end > start else svg
-    inner = re.sub(r"\s*<style>.*?</style>", "", inner, count=1, flags=re.S)
-    inner = re.sub(r'<rect\b[^>]*fill="' + re.escape(bg_hex) + r'"[^>]*/>\s*', "", inner, count=1)
+    inner = re.sub(r"<(\w+)([^>]*?)(/?>)", tag, inner)
     inner = re.sub(r"\.000000\b", "", inner)
-    inner = re.sub(r"\s*\n\s*", " ", inner)
-    inner = inner.replace("> <", "><").strip()
-    return bg_hex, viewbox, inner
+    inner = re.sub(r"\s+", " ", inner).replace("> <", "><").strip()
+    return vb, f'<g id="dp-{pid}">{inner}</g>'
 
 
-def symbol_id(plate_id, theme):
-    return f"dpsym-{plate_id}-{theme}"
+ARTS = {}
 
 
-def render_wallpaper_scene(plate_id, theme, x, y, w, h, with_card=True, with_matte=True):
-    """Compose a 16:9 botanical scene matching `daypress render` at (x, y, w, h)."""
-    plate = ALMANAC[plate_id]
-    bg_hex = plate["bg_hex"] if theme == "raw" else THEME_BGS.get(theme, "#1d222b")
-    is_light = theme == "warm-paper"
+def art(pid):
+    if pid not in ARTS:
+        ARTS[pid] = _art(pid)
+    return ARTS[pid]
 
-    PICS[0] += 1
-    uid = PICS[0]
-    cid = f"dpsc-{uid}"
-    o = [
-        f'<clipPath id="{cid}"><rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{8 if w < 600 else 0}"/></clipPath>',
-        f'<g clip-path="url(#{cid})"><g transform="translate({x:.1f},{y:.1f}) scale({w / 1000.0:.5f},{h / 562.0:.5f})">',
-        f'<rect width="1000" height="562" fill="{bg_hex}"/>',
-    ]
 
-    if USE_SYMBOLS:
-        o.append(f'<use href="#{symbol_id(plate_id, theme)}" width="1000" height="562"/>')
+def slots(pid, theme):
+    """The custom properties that grade a plate for a theme."""
+    p = ALMANAC[pid]
+    bg = THEME_BGS.get(theme, p["bg_hex"])
+    v = {f"c{k}": bg for k in range(MAX_K)}
+    v.update({c["slot"]: grade(c["hex"], theme) for c in p["colors"]})
+    v["bg"] = bg
+    return ";".join(f"--{k}:{c}" for k, c in v.items())
+
+
+# The card's faces: render.rs asks for "Liberation Serif" and "Liberation
+# Sans" (embedded here) and PragmataPro, which can't be embedded, so its
+# monospace lines take the kit's JetBrains Mono, as the bar does.
+FONTS = {
+    "dpserif": Font(Path("/usr/share/fonts/liberation/LiberationSerif-BoldItalic.ttf")),
+    "dpsans": Font(Path("/usr/share/fonts/liberation/LiberationSans-Regular.ttf")),
+    "dpsansb": Font(Path("/usr/share/fonts/liberation/LiberationSans-Bold.ttf")),
+    # The drawer's `.species-latin` is `font-family: serif` in bold italic:
+    # fontconfig gives Noto Serif.
+    "dpnoto": Font(Path("/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf")),
+}
+USED = {k: set() for k in FONTS}
+
+
+def ftext(x, y, s, fam, size, fill, extra=""):
+    USED[fam].update(s)
+    return f'<text x="{x:g}" y="{y:g}" font-family="{fam}" font-size="{size:g}" fill="{fill}"{extra}>{esc(s)}</text>'
+
+
+def font_faces(used=None) -> str:
+    used = used or USED
+    return "".join(f'@font-face {{ font-family: "{fam}"; src: url(data:font/woff;base64,'
+                   f'{subset_font(FONTS[fam], chars | {" "})}) format("woff"); }}'
+                   for fam, chars in used.items() if chars)
+
+
+def _wrap2(text, n):
+    """render.rs wrap_two_lines."""
+    words = text.split()
+    line1, split = "", len(words)
+    for i, w in enumerate(words):
+        nxt = len(w) if not line1 else len(line1) + 1 + len(w)
+        if nxt > n and line1:
+            split = i
+            break
+        line1 = f"{line1} {w}" if line1 else w
+    line2 = " ".join(words[split:])
+    if len(line2) > n + 4:
+        line2 = line2[:n] + "..."
+    return line1, line2
+
+
+def plate(pid, theme, x, y, w, h, card=True, label=None, matte=True):
+    """render.rs compose_svg at (x, y, w, h): the plate on its ground, the
+    matte, and the Species Info Card."""
+    p = ALMANAC[pid]
+    vb, _ = art(pid)
+    aspect = w / max(h, 1)
+    if aspect > 1.9:
+        cw, ch, fit = 562.0 * aspect, 562.0, "xMaxYMid meet"
+    elif aspect < 1.2:
+        cw, ch, fit = 1000.0, 1000.0 / aspect, "xMidYMid meet"
+    elif aspect >= 1000.0 / 562.0:
+        cw, ch, fit = 562.0 * aspect, 562.0, "xMaxYMid slice"
     else:
-        _, vb, inner = plate_layers(plate_id, theme)
-        o.append(f'<svg x="0" y="0" width="1000" height="562" viewBox="{vb}" preserveAspectRatio="xMidYMid slice">{inner}</svg>')
-
-    if with_matte:
-        vid = f"dpv-{uid}"
-        border_col = "#c4a381" if is_light else "#4c566a"
-        tick_col = "#c95d3e" if is_light else FROST
-        top_op = "0.04" if is_light else "0.035"
-        edge_op = "0.14" if is_light else "0.22"
-        edge_col = "#8c7056" if is_light else "#000000"
+        cw, ch, fit = 1000.0, 1000.0 / aspect, "xMaxYMid slice"
+    bg = THEME_BGS.get(theme, p["bg_hex"])
+    light = theme == "warm-paper"
+    o = [f'<svg x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" viewBox="0 0 {cw:g} {ch:g}" '
+         f'preserveAspectRatio="none" overflow="hidden">',
+         f'<rect width="{cw:g}" height="{ch:g}" fill="{bg}"/>',
+         f'<svg width="{cw:g}" height="{ch:g}" viewBox="{" ".join(f"{v:g}" for v in vb)}" preserveAspectRatio="{fit}">'
+         f'<use href="#dp-{pid}" style="{slots(pid, theme)}"/></svg>']
+    if matte:
+        border, tick = ("#c4a381", "#c95d3e") if light else ("#4c566a", "#88c0d0")
+        r, r2, b, b2 = cw - 14, cw - 34, ch - 14, ch - 34
+        o.append(f'<rect width="{cw:g}" height="{ch:g}" fill="url(#dpVignette)"/>'
+                 f'<rect x="14" y="14" width="{cw - 28:g}" height="{ch - 28:g}" rx="4" fill="none" stroke="{border}" '
+                 f'stroke-opacity="0.45" stroke-width="1"/>'
+                 f'<path d="M14 34 L14 14 L34 14 M{r2:g} 14 L{r:g} 14 L{r:g} 34 M14 {b2:g} L14 {b:g} L34 {b:g} '
+                 f'M{r2:g} {b:g} L{r:g} {b:g} L{r:g} {b2:g}" fill="none" stroke="{tick}" stroke-opacity="0.55" '
+                 f'stroke-width="1.3"/>')
+    if card:
+        cbg, cst, kick, title, sub, lbl, note, body, foot = (
+            ("#f4ede1", "#c4a381", "#c95d3e", "#2e241f", "#7d5a44", "#7d5a44", "#c95d3e", "#2e241f", "#7d5a44")
+            if light else
+            ("#2e3440", "#4c566a", "#88c0d0", "#eceff4", "#a3be8c", "#88c0d0", "#ebcb8b", "#d8dee9", "#81a1c1"))
+        id1, id2 = _wrap2(p["id_key"], 38)
+        n1, n2 = _wrap2(p["note"], 42)
+        # resvg collapses the double spaces render.rs writes here.
+        foot_s = f'cat: {p["category"]} | theme: {theme} | no. {p["number"]:03d}'
         o.append(
-            f'<defs><radialGradient id="{vid}" cx="68%" cy="48%" r="76%">'
-            f'<stop offset="0%" stop-color="#ffffff" stop-opacity="{top_op}"/>'
-            f'<stop offset="55%" stop-color="{edge_col}" stop-opacity="0"/>'
-            f'<stop offset="100%" stop-color="{edge_col}" stop-opacity="{edge_op}"/>'
-            f'</radialGradient></defs>'
-            f'<rect width="1000" height="562" fill="url(#{vid})"/>'
-            f'<rect x="14" y="14" width="972" height="534" rx="4" fill="none" stroke="{border_col}" stroke-opacity="0.45" stroke-width="1"/>'
-            f'<path d="M14 34 L14 14 L34 14 M966 14 L986 14 L986 34 M14 528 L14 548 L34 548 M966 548 L986 548 L986 528" fill="none" stroke="{tick_col}" stroke-opacity="0.55" stroke-width="1.3"/>'
-        )
-
-    if with_card:
-        if is_light:
-            cbg, cstr, kcol, tcol, scol, lcol, ncol, bcol, fcol = (
-                "#f4ede1", "#c4a381", "#c95d3e", "#2e241f", "#7d5a44", "#7d5a44", "#c95d3e", "#2e241f", "#7d5a44"
-            )
-        else:
-            cbg, cstr, kcol, tcol, scol, lcol, ncol, bcol, fcol = (
-                "#2e3440", "#4c566a", FROST, BRIGHT, GO, FROST, AMBER, "#d8dee9", "#81a1c1"
-            )
-        id1, id2 = wrap_two_lines(plate["id_key"], 38)
-        n1, n2 = wrap_two_lines(plate["note"], 42)
-        foot = f'cat: {plate["category"]}  |  theme: {theme}  |  no. {plate["number"]:03d}'
-        o.append(
-            f'<g>'
-            f'<rect x="28" y="48" width="328" height="252" rx="8" fill="{cbg}" fill-opacity="0.90" stroke="{cstr}" stroke-width="1.2"/>'
-            f'<text x="44" y="72" font-family="{FONT}" font-size="10.5" font-weight="700" letter-spacing="1.1" fill="{kcol}">DAYPRESS - NO. {plate["number"]:03d}</text>'
-            f'<text x="44" y="101" font-family="{SERIF}" font-style="italic" font-size="23" font-weight="700" fill="{tcol}">{esc(plate["latin"])}</text>'
-            f'<text x="44" y="122" font-family="{SANS}" font-size="11.5" font-weight="600" fill="{scol}">{esc(plate["common"])} - {esc(plate["family"])}</text>'
-            f'<line x1="44" y1="135" x2="340" y2="135" stroke="{cstr}" stroke-width="1"/>'
-            f'<text x="44" y="156" font-family="{SANS}" font-size="11" font-weight="700" fill="{lcol}">ID:</text>'
-            f'<text x="68" y="156" font-family="{SANS}" font-size="11" fill="{bcol}">{esc(id1)}</text>'
-            f'<text x="68" y="172" font-family="{SANS}" font-size="11" fill="{bcol}">{esc(id2)}</text>'
-            f'<text x="44" y="198" font-family="{SANS}" font-size="11" font-weight="700" fill="{ncol}">Field note:</text>'
-            f'<text x="44" y="216" font-family="{SANS}" font-size="11" fill="{bcol}">{esc(n1)}</text>'
-            f'<text x="44" y="232" font-family="{SANS}" font-size="11" fill="{bcol}">{esc(n2)}</text>'
-            f'<line x1="44" y1="252" x2="340" y2="252" stroke="{cstr}" stroke-opacity="0.55" stroke-width="1"/>'
-            f'<text x="44" y="274" font-family="{FONT}" font-size="10" fill="{fcol}">{esc(foot)}</text>'
-            f'</g>'
-        )
-
-    o.append("</g></g>")
+            f'<rect x="28" y="48" width="328" height="252" rx="8" fill="{cbg}" fill-opacity="0.90" stroke="{cst}" '
+            f'stroke-width="1.2"/>'
+            + ui.svg_text(44, 72, label or "DAILY BOTANICAL", 10.5, kit.Color.parse_hex(kick), True, 1.1)
+            + ftext(44, 101, p["latin"], "dpserif", 23, title)
+            + ftext(44, 122, f'{p["common"]} - {p["family"]}', "dpsansb", 11.5, sub)
+            + f'<line x1="44" y1="135" x2="340" y2="135" stroke="{cst}" stroke-width="1"/>'
+            + ftext(44, 156, "ID:", "dpsansb", 11, lbl)
+            + ftext(68, 156, id1, "dpsans", 11, body) + ftext(68, 172, id2, "dpsans", 11, body)
+            + ftext(44, 198, "Field note:", "dpsansb", 11, note)
+            + ftext(44, 216, n1, "dpsans", 11, body) + ftext(44, 232, n2, "dpsans", 11, body)
+            + f'<line x1="44" y1="252" x2="340" y2="252" stroke="{cst}" stroke-opacity="0.55" stroke-width="1"/>'
+            + ui.svg_text(44, 274, foot_s, 10, kit.Color.parse_hex(foot)))
+    o.append("</svg>")
     return "".join(o)
 
 
-def g_leaf(cx, cy, c, s=1.0):
-    """Compact botanical leaf silhouette matching Nerd Font nf-md-leaf."""
-    return (
-        f'<path d="M{cx - 5.2 * s:.1f},{cy + 4.8 * s:.1f} '
-        f'C{cx - 6.0 * s:.1f},{cy - 2.4 * s:.1f} {cx - 0.8 * s:.1f},{cy - 6.2 * s:.1f} {cx + 6.0 * s:.1f},{cy - 6.0 * s:.1f} '
-        f'C{cx + 5.6 * s:.1f},{cy + 1.0 * s:.1f} {cx + 1.4 * s:.1f},{cy + 5.6 * s:.1f} {cx - 5.2 * s:.1f},{cy + 4.8 * s:.1f} Z" fill="{c}"/>'
-        f'<path d="M{cx - 6.5 * s:.1f},{cy + 6.2 * s:.1f} L{cx + 1.5 * s:.1f},{cy - 1.6 * s:.1f}" '
-        f'stroke="{WELL}" stroke-width="{1.2 * s:.2f}" stroke-linecap="round"/>'
-    )
+VIGNETTE = ('<radialGradient id="dpVignette" cx="68%" cy="48%" r="76%">'
+            '<stop offset="0%" stop-color="#ffffff" stop-opacity="0.035"/>'
+            '<stop offset="55%" stop-color="#000000" stop-opacity="0"/>'
+            '<stop offset="100%" stop-color="#000000" stop-opacity="0.22"/></radialGradient>')
 
 
-def g_cat(cat, cx, cy, size=12.0):
-    """Vector silhouette per botanical category matching daypress-board/src/icons.rs."""
-    c = CAT_COLORS.get(cat, FROST)
-    s = size / 16.0
-    if cat == "conifer":
-        return (
-            f'<polygon points="{cx},{cy - 6.5 * s:.1f} {cx + 3.6 * s:.1f},{cy - 1.8 * s:.1f} '
-            f'{cx + 1.6 * s:.1f},{cy - 1.8 * s:.1f} {cx + 5.2 * s:.1f},{cy + 3.4 * s:.1f} '
-            f'{cx - 5.2 * s:.1f},{cy + 3.4 * s:.1f} {cx - 1.6 * s:.1f},{cy - 1.8 * s:.1f} '
-            f'{cx - 3.6 * s:.1f},{cy - 1.8 * s:.1f}" fill="{c}"/>'
-            f'<rect x="{cx - 0.9 * s:.1f}" y="{cy + 3.3 * s:.1f}" width="{1.8 * s:.1f}" height="{3.0 * s:.1f}" fill="{c}"/>'
-        )
-    if cat == "fern":
-        ribs = "".join(
-            f'<line x1="{cx + ox * s:.1f}" y1="{cy + oy * s:.1f}" x2="{cx + (ox - 2.3) * s:.1f}" y2="{cy + (oy - 0.9) * s:.1f}" stroke="{c}" stroke-width="{1.2 * s:.2f}" stroke-linecap="round"/>'
-            f'<line x1="{cx + ox * s:.1f}" y1="{cy + oy * s:.1f}" x2="{cx + (ox + 2.5) * s:.1f}" y2="{cy + (oy - 0.4) * s:.1f}" stroke="{c}" stroke-width="{1.2 * s:.2f}" stroke-linecap="round"/>'
-            for ox, oy in [(-2.6, 3.6), (-1.4, 1.0), (0.0, -1.5), (1.8, -3.7)]
-        )
-        return (
-            f'<path d="M{cx - 3.8 * s:.1f},{cy + 6.2 * s:.1f} Q{cx - 2.2 * s:.1f},{cy:.1f} {cx + 4.2 * s:.1f},{cy - 6.0 * s:.1f}" '
-            f'fill="none" stroke="{c}" stroke-width="{1.3 * s:.2f}" stroke-linecap="round"/>{ribs}'
-        )
-    if cat == "fungi":
-        return (
-            f'<path d="M{cx - 5.8 * s:.1f},{cy + 0.2 * s:.1f} C{cx - 5.8 * s:.1f},{cy - 4.8 * s:.1f} {cx + 5.8 * s:.1f},{cy - 4.8 * s:.1f} {cx + 5.8 * s:.1f},{cy + 0.2 * s:.1f} Z" fill="{c}"/>'
-            f'<rect x="{cx - 1.5 * s:.1f}" y="{cy + 0.4 * s:.1f}" width="{3.0 * s:.1f}" height="{5.6 * s:.1f}" rx="{1.1 * s:.1f}" fill="{c}" fill-opacity=".85"/>'
-        )
-    if cat == "cactus":
-        return (
-            f'<path d="M{cx:.1f},{cy + 6.2 * s:.1f} V{cy - 5.4 * s:.1f} '
-            f'M{cx:.1f},{cy + 1.5 * s:.1f} H{cx - 3.8 * s:.1f} V{cy - 2.6 * s:.1f} '
-            f'M{cx:.1f},{cy - 0.8 * s:.1f} H{cx + 3.8 * s:.1f} V{cy - 4.1 * s:.1f}" '
-            f'fill="none" stroke="{c}" stroke-width="{1.8 * s:.2f}" stroke-linecap="round" stroke-linejoin="round"/>'
-        )
-    if cat == "berry":
-        dots = "".join(
-            f'<circle cx="{cx + bx * s:.1f}" cy="{cy + by * s:.1f}" r="{1.6 * s:.1f}" fill="{c}"/>'
-            for bx, by in [(3.6, -2.8), (1.4, 1.8), (-1.5, 4.6)]
-        )
-        return (
-            f'<path d="M{cx - 4.8 * s:.1f},{cy + 4.8 * s:.1f} Q{cx:.1f},{cy:.1f} {cx + 4.8 * s:.1f},{cy - 5.2 * s:.1f}" '
-            f'fill="none" stroke="{c}" stroke-width="{1.2 * s:.2f}" stroke-linecap="round"/>{dots}'
-        )
-    return g_leaf(cx, cy, c, s * 0.9)
+def plate_defs(pids, icons="") -> str:
+    return "<defs>" + VIGNETTE + icons + "".join(art(pid)[1] for pid in sorted(pids)) + "</defs>"
 
 
-def _card(o, y, h):
-    o.append(f'<rect x="{PAD}" y="{y}" width="{IW}" height="{h}" rx="11" fill="{TILE}" stroke="{TILE_LINE}"/>')
+# ---------------------------------------------------------------- the drawer
+# crates/daypress-board/src/drawer.rs, widget for widget. The look is
+# bar-anchor's with Daypress's own stylesheet on top, as the drawer loads it.
 
-
-def _button(o, spots, name, x, y, w, text, active=False, danger=False):
-    fill = "none"
-    stroke = FROST if active else PANEL_LINE
-    fg = RED if danger else (FROST if active else FG)
-    o.append(f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="24" rx="7" fill="{fill}" stroke="{stroke}"/>')
-    o.append(tx(x + w / 2, y + 16, text, 11, fg, 400, "middle"))
-    if name:
-        spots[name] = (x, y, w, 24)
-
-
-def _fit(text, max_chars):
-    return text if len(text) <= max_chars else text[: max_chars - 3].rstrip() + "..."
-
-
-def _today(o, spots, y, plate_id, theme, pinned):
-    plate = ALMANAC[plate_id]
-    pw = IW
-    ph = round(pw * 9.0 / 16.0)
-    o.append(f'<rect x="{PAD - 1}" y="{y - 1}" width="{pw + 2}" height="{ph + 2}" rx="9" fill="{WELL}" stroke="{PANEL_LINE}"/>')
-    o.append(render_wallpaper_scene(plate_id, theme, PAD, y, pw, ph, with_card=True, with_matte=True))
-    y += ph + 10
-
-    id1, id2 = wrap_two_lines(plate["id_key"], 52)
-    n1, n2 = wrap_two_lines(plate["note"], 54)
-    card_h = 122 if (id2 or n2) else 108
-    _card(o, y, card_h)
-    mx = PAD + 12
-    o.append(f'<text x="{mx}" y="{y + 24}" font-family="{SERIF}" font-style="italic" font-size="16" font-weight="700" fill="{NAME}">{esc(plate["latin"])}</text>')
-    o.append(tx(mx, y + 40, f'{plate["common"]} - {plate["family"]}', 11, GO, 600))
-    cat = plate["category"]
-    clbl = {"conifer": "Conifer", "fern": "Fern", "fungi": "Fungi", "cactus": "Cactus", "berry": "Berry", "leaf": "Leaf"}[cat]
-    bw_c = 76 if cat == "conifer" else 68
-    bx = PAD + IW - bw_c - 12
-    o.append(f'<rect x="{bx}" y="{y + 10}" width="{bw_c}" height="20" rx="5" fill="none" stroke="{PANEL_LINE}"/>')
-    o.append(g_cat(cat, bx + 12, y + 20, 11))
-    o.append(tx(bx + 22, y + 23.5, clbl, 10.5, DIM))
-    o.append(tx(mx, y + 57, "IDENTIFICATION", 9.5, FROST, 700, attrs='letter-spacing="0.8"'))
-    o.append(tx(mx, y + 71, id1, 10.5, DIM))
-    ny = y + 89
-    if id2:
-        o.append(tx(mx, y + 84, id2, 10.5, DIM))
-        ny = y + 100
-    o.append(tx(mx, ny, "FIELD NOTE", 9.5, FROST, 700, attrs='letter-spacing="0.8"'))
-    o.append(tx(mx, ny + 14, n1, 10.5, DIM))
-    if n2:
-        o.append(tx(mx, ny + 27, n2, 10.5, DIM))
-    y += card_h + 10
-
-    bw = (IW - 18) / 4
-    _button(o, spots, "today:next", PAD, y, bw, "Next")
-    _button(o, spots, "today:pin", PAD + bw + 6, y, bw, "Unpin" if pinned else "Pin", active=pinned)
-    _button(o, spots, "today:card", PAD + 2 * (bw + 6), y, bw, "Card On", active=True)
-    _button(o, spots, "today:flag", PAD + 3 * (bw + 6), y, bw, "Flag", danger=True)
-    y += 32
-
-    o.append(tx(PAD, y + 9, "THEME PRESET", 10, DIM, 400, attrs='letter-spacing="1.5"'))
-    y += 16
-    themes = [
-        ("nord", "Nord"),
-        ("nord0", "Nord 0"),
-        ("gruvbox", "Gruvbox"),
-        ("catppuccin", "Mocha"),
-        ("warm-paper", "Paper"),
-        ("raw", "Raw"),
-    ]
-    tw = (IW - 20) / 6
-    for i, (slug, name) in enumerate(themes):
-        tx0 = PAD + i * (tw + 4)
-        on = slug == theme
-        o.append(f'<rect x="{tx0:.1f}" y="{y}" width="{tw:.1f}" height="21" rx="10.5" fill="{TILE_HOVER if on else TILE}" stroke="{FROST if on else "none"}"/>')
-        o.append(tx(tx0 + tw / 2, y + 14, name, 10, FG if on else DIM, 600, "middle"))
-        if slug == "warm-paper":
-            spots["today:theme:paper"] = (tx0, y, tw, 21)
-        spots[f"today:theme:{slug}"] = (tx0, y, tw, 21)
-    return y + 24
-
-
+LOOK = kit.Look(app_css=APP / "crates/daypress-board/src/style.css")
+DRAWER_W = 404  # the config's bar.drawer_width, at least 404
+MAX_H = 0.80 * 1080  # DRAWER_MAX_HEIGHT of the desk
+LEAF = "\U000f032a"  # daypress-core lamp.rs
+YEAR = 2026
+TODAY = (11, 10)  # the canonical desk's Tue Nov 10
+TABS = ["Today", "Calendar", "Catalog"]
+HINTS = [("1-3", "tabs"), ("n", "next"), ("p", "pin"), ("f", "flag"), ("c", "card"), ("Esc", "close")]
+THEMES = [("nord", "Nord"), ("nord0", "Nord 0"), ("gruvbox", "Gruvbox"), ("catppuccin", "Mocha"),
+          ("warm-paper", "Paper"), ("raw", "Raw")]
+CATS = ["conifer", "fern", "fungi", "cactus", "berry", "leaf"]  # Category::ALL
+CAT_LABEL = {"conifer": "Conifer", "fern": "Fern", "fungi": "Fungi", "cactus": "Cactus", "berry": "Berry",
+             "leaf": "Bloom/Leaf"}
+# almanac.rs MONTH_THEMES: short, name, focus, categories.
 MONTHS = [
-    ("Jan", 24, ["conifer", "fungi", "fern"]),
-    ("Feb", 7, ["leaf", "fern", "fungi"]),
-    ("Mar", 4, ["fern", "leaf", "berry"]),
-    ("Apr", 1, ["leaf", "fern", "conifer"]),
-    ("May", 2, ["leaf", "berry", "fern"]),
-    ("Jun", 3, ["leaf", "cactus", "fern"]),
-    ("Jul", 4, ["cactus", "leaf", "fern"]),
-    ("Aug", 3, ["leaf", "cactus", "berry"]),
-    ("Sep", 0, ["berry", "leaf", "fungi"]),
-    ("Oct", 4, ["fungi", "leaf", "fern"]),
-    ("Nov", 23, ["leaf", "fungi", "fern"]),
-    ("Dec", 31, ["conifer", "fern", "fungi", "berry"]),
+    ("Jan", "January", "Frost, Bark & Lichens", ["conifer", "fungi", "fern"]),
+    ("Feb", "February", "Snowdrops & Roots", ["leaf", "fern", "fungi"]),
+    ("Mar", "March", "Fern Unfurling", ["fern", "leaf", "berry"]),
+    ("Apr", "April", "Spring Ephemerals", ["leaf", "fern", "conifer"]),
+    ("May", "May", "Pollinator Blooms", ["leaf", "berry", "fern"]),
+    ("Jun", "June", "Meadow Wildflowers", ["leaf", "cactus", "fern"]),
+    ("Jul", "July", "Desert & Cacti", ["cactus", "leaf", "fern"]),
+    ("Aug", "August", "Prairie & Thistles", ["leaf", "cactus", "berry"]),
+    ("Sep", "September", "Seed Pods & Grain", ["berry", "leaf", "fungi"]),
+    ("Oct", "October", "Fungi & Canopy", ["fungi", "leaf", "fern"]),
+    ("Nov", "November", "Late Ginkgo & Moss", ["leaf", "fungi", "fern"]),
+    ("Dec", "December", "Evergreens & Solstice", ["conifer", "fern", "fungi", "berry"]),
 ]
+PANEL_PATH = ("window.drawer.daypress", "box.panel")
+
+# icons.rs, in its 16 px square: (fill paths, stroke paths) per category,
+# each as (d, alpha, line width).
+ICONS = {
+    "conifer": [("f", "M8 1.5L11.6 6.2H9.6L13.2 11.4H2.8L6.4 6.2H4.4Z", 1, 0), ("f", "M7.1 11.3h1.8v3.3h-1.8z", 1, 0)],
+    "fern": [("s", "M4.2 14.2C4.6 9.2 7.6 4.4 12.2 2", 1, 1.3)] + [
+        ("s", f"M{px} {py}L{px + a} {py + b}M{px} {py}L{px + c} {py + d}", 1, 1.3)
+        for px, py, a, b, c, d in [(5.0, 11.6, -2.5, -1.0, 2.8, -0.4), (6.0, 9.0, -2.8, -1.2, 3.0, -0.5),
+                                   (7.4, 6.5, -2.6, -1.2, 2.8, -0.5), (9.2, 4.3, -2.0, -1.0, 2.1, -0.4)]],
+    "fungi": [("f", "M2.2 8.2C2.2 3.2 13.8 3.2 13.8 8.2Z", 1, 0),
+              ("f", "M6.6 8.4L9.4 8.4L9.8 14.3C8 14.8 8 14.8 6.2 14.3Z", 0.85, 0)],
+    "cactus": [("s", "M8 14.2L8 2.6", 1, 2.2), ("s", "M8 9.5L4.2 9.5L4.2 5.4M8 7.2L11.8 7.2L11.8 3.9", 1, 1.7)],
+    "berry": [("s", "M3 13C6 10.5 9.5 6.5 12.8 2.8", 1, 1.3), ("f", "M6 10.3C4 7.5 5.8 4.8 8.6 6.8Z", 0.72, 0)] + [
+        ("f", f"M{bx - r} {by}a{r} {r} 0 1 0 {2 * r} 0a{r} {r} 0 1 0 {-2 * r} 0Z", 1, 0)
+        for bx, by, r in [(11.8, 5.0, 1.7), (9.6, 9.8, 1.75), (6.5, 12.8, 1.5)]],
+    "leaf": [("f", "M3.4 12.6C2.8 6.4 7.4 2.4 13.4 2.4C13.4 8.6 9.4 13 3.4 12.6Z", 1, 0),
+             ("s", "M2 14L4.5 11.5", 1, 1.4)],
+}
 
 
-def _calendar(o, spots, y):
-    mw = (IW - 18) / 4
-    mh = 40
-    for idx, (mname, cnt, cats) in enumerate(MONTHS):
-        col, row = idx % 4, idx // 4
-        mx = PAD + col * (mw + 6)
-        my = y + row * (mh + 5)
-        active = idx == 11
-        o.append(f'<rect x="{mx:.1f}" y="{my:.1f}" width="{mw:.1f}" height="{mh}" rx="8" fill="{TILE}" stroke="{FROST if active else "none"}"/>')
-        o.append(tx(mx + 8, my + 14, mname, 11, FG, 700))
-        o.append(tx(mx + mw - 8, my + 14, str(cnt), 10, DIM, 400, "end"))
-        for ci, c in enumerate(cats):
-            o.append(g_cat(c, mx + 14 + ci * 15, my + 29, 11.5))
-    y += 3 * (mh + 5) + 6
+class Icon(ui.Widget):
+    """icons.rs category_icon: a `size` px drawing area in its category's
+    color (`.cat-fern`)."""
+    node = "drawingarea"
 
-    o.append(tx(PAD, y + 10, "DECEMBER 2026 - Evergreens & Solstice", 10, DIM, 400, attrs='letter-spacing="1.5"'))
-    y += 17
-    dw = (IW - 24) / 7
-    for i, hd in enumerate(["S", "M", "T", "W", "T", "F", "S"]):
-        o.append(tx(PAD + i * (dw + 4) + dw / 2, y + 10, hd, 10, DIM, 700, "middle"))
-    y += 15
+    def __init__(self, cat, size=13, **kw):
+        super().__init__([f"cat-{cat}"], size=(size, size), **kw)
+        self.cat, self.px = cat, size
 
-    day_cats = [
-        "conifer", "fungi", "fern", "conifer", "berry", "leaf", "cactus",
-        "fungi", "fern", "conifer", "berry", "conifer", "fern", "conifer",
-        "fungi", "cactus", "conifer", "fern", "berry", "conifer", "conifer",
-        "fungi", "fern", "berry", "conifer", "cactus", "leaf", "fern",
-        "fungi", "conifer", "leaf",
-    ]
-    for day in range(1, 32):
-        cell = 2 + (day - 1)
-        c, r = cell % 7, cell // 7
-        dx = PAD + c * (dw + 4)
-        dy = y + r * 28
-        sel = day == 22
-        today = day == 2
-        stroke = FROST if sel else (GO if today else "none")
-        fill = TILE
-        o.append(f'<rect x="{dx:.1f}" y="{dy:.1f}" width="{dw:.1f}" height="24" rx="6" fill="{fill}" stroke="{stroke}"/>')
-        o.append(tx(dx + dw / 2, dy + 12, str(day), 10, FG, 600, "middle"))
-        o.append(f'<circle cx="{dx + dw / 2:.1f}" cy="{dy + 19:.1f}" r="2.1" fill="{CAT_COLORS[day_cats[day - 1]]}"/>')
-    y += 5 * 28 + 8
-
-    _card(o, y, 80)
-    o.append(render_wallpaper_scene("sarcoscypha-coccinea", "nord", PAD + 8, y + 7, 118, 66, with_card=False, with_matte=True))
-    o.append(tx(PAD + 136, y + 20, "Dec 22 - Plate #022", 10, FROST, 700))
-    o.append(tx(PAD + 136, y + 36, "Sarcoscypha coccinea", 11.5, GO, 600))
-    o.append(tx(PAD + 136, y + 50, "Scarlet Elf Cup", 10.5, DIM))
-    _button(o, spots, "calendar:apply", PAD + 136, y + 56, 86, "Apply Today")
-    _button(o, spots, "calendar:pin", PAD + 228, y + 56, 52, "Pin")
-    return y + 82
+    def draw_content(self, ctx, path, x, y, w, h):
+        c = ctx.look.style(*path).color.hex
+        side = min(w, h)
+        ctx.out.append(f'<use href="#dpi-{self.cat}" x="{x + (w - side) / 2:.2f}" y="{y + (h - side) / 2:.2f}" '
+                       f'width="{side:g}" height="{side:g}" color="{c}"/>')
 
 
-def _catalog(o, spots, y):
-    o.append(tx(PAD, y + 9, "REPRESENTATION BIAS", 10, DIM, 400, attrs='letter-spacing="1.5"'))
-    y += 16
-    bw = (IW - 6) / 2
-    cats = [("conifer", "Conifer"), ("fern", "Fern"), ("fungi", "Fungi"), ("cactus", "Cactus"), ("berry", "Berry"), ("leaf", "Leaf")]
-    for idx, (slug, lbl) in enumerate(cats):
-        bx = PAD + (idx % 2) * (bw + 6)
-        by = y + (idx // 2) * 32
-        o.append(f'<rect x="{bx:.1f}" y="{by}" width="{bw:.1f}" height="27" rx="8" fill="{WELL}" stroke="{TILE_LINE}"/>')
-        o.append(g_cat(slug, bx + 12, by + 13.5, 11))
-        o.append(tx(bx + 23, by + 17.5, lbl, 10.5, FG))
-        for wi, wlbl in enumerate(["0x", "1x", "2x"]):
-            sx = bx + bw - 82 + wi * 26
-            on = wi == 1
-            o.append(f'<rect x="{sx:.1f}" y="{by + 4.5}" width="23" height="18" rx="5" fill="{TILE_HOVER if on else TILE}" stroke="{FROST if on else "none"}"/>')
-            o.append(tx(sx + 11.5, by + 16.5, wlbl, 9.5, FG if on else DIM, 700, "middle"))
-    y += 102
-
-    fx = PAD
-    for i, pill in enumerate(["All", "Conifer", "Fern", "Fungi", "Cactus"]):
-        pw = len(pill) * 6.5 + 18
-        on = i == 0
-        o.append(f'<rect x="{fx:.1f}" y="{y}" width="{pw:.1f}" height="20" rx="10" fill="{TILE_HOVER if on else TILE}" stroke="{FROST if on else "none"}"/>')
-        o.append(tx(fx + pw / 2, y + 13.5, pill, 10.5, FG if on else DIM, 600, "middle"))
-        fx += pw + 5
-    y += 28
-
-    o.append(tx(PAD, y + 9, "PLATES (1-16 OF 33)", 10, DIM, 400, attrs='letter-spacing="1.5"'))
-    for px, glyph, tint in [(PAD + IW - 46, "\u2039", DIM), (PAD + IW - 20, "\u203a", FG)]:
-        o.append(f'<rect x="{px:.1f}" y="{y - 4}" width="20" height="17" rx="8.5" fill="{TILE}" stroke="none"/>')
-        o.append(tx(px + 10, y + 8.5, glyph, 11, tint, 600, "middle"))
-    y += 16
-    cw = (IW - 8) / 2
-    items = [
-        ("taxus-baccata", "Taxus baccata", "#001 English Yew", "conifer", True),
-        ("amanita-muscaria", "Amanita muscaria", "#002 Fly Agaric", "fungi", False),
-        ("opuntia-engelmannii", "Opuntia engelmannii", "#007 Prickly Pear", "cactus", False),
-        ("sarcoscypha-coccinea", "Sarcoscypha coccinea", "#022 Scarlet Elf Cup", "fungi", False),
-    ]
-    for idx, (sp, lat, com, cat, cur) in enumerate(items):
-        cx = PAD + (idx % 2) * (cw + 8)
-        cy = y + (idx // 2) * 136
-        o.append(f'<rect x="{cx:.1f}" y="{cy}" width="{cw:.1f}" height="128" rx="9" fill="{TILE}" stroke="{GO if cur else "none"}"/>')
-        o.append(render_wallpaper_scene(sp, "nord", cx + 6, cy + 6, cw - 12, 82, with_card=False, with_matte=True))
-        o.append(tx(cx + 8, cy + 103, _fit(lat, 20), 10.5, GO, 600))
-        o.append(g_cat(cat, cx + 14, cy + 117, 10.5))
-        o.append(tx(cx + 24, cy + 120, _fit(com, 19), 9.5, DIM))
-    return y + 266
+def icon_defs() -> str:
+    """Each category's icon once, in currentColor, for the Icons to use."""
+    out = []
+    for cat, parts in ICONS.items():
+        body = []
+        for kind, d, a, lw in parts:
+            op = f' opacity="{a:g}"' if a < 1 else ""
+            body.append(f'<path d="{d}" fill="currentColor"{op}/>' if kind == "f" else
+                        f'<path d="{d}" fill="none" stroke="currentColor" stroke-width="{lw:g}"{op}/>')
+        out.append(f'<symbol id="dpi-{cat}" viewBox="0 0 16 16" overflow="visible" stroke-linecap="round" '
+                   f'stroke-linejoin="round">{"".join(body)}</symbol>')
+    return "".join(out)
 
 
-def draw_drawer(tab, plate_id="amanita-muscaria", theme="nord", pinned=False):
-    """Draw Daypress drawer on `tab` ('Today', 'Calendar', or 'Catalog')."""
-    o, spots = [], {}
-    y = 56
-    tw = (IW - 12) / 3
-    for i, name in enumerate(TABS):
-        x = PAD + i * (tw + 6)
-        on = name == tab
-        o.append(
-            f'<rect x="{x:.1f}" y="{y}" width="{tw:.1f}" height="24" rx="8" '
-            f'fill="{TILE_HOVER if on else "none"}"/>'
-        )
-        o.append(tx(x + tw / 2, y + 16, name, 11.5, FG if on else DIM, 600, "middle"))
-        spots[f"tab:{name.lower()}"] = (x, y, tw, 24)
+class Dot(ui.Widget):
+    """icons.rs category_dot: a 7 px dot in its category's color."""
+    node = "drawingarea"
 
-    body_at = len(o)
-    if tab == "Today":
-        end = _today(o, spots, 90, plate_id, theme, pinned)
-    elif tab == "Calendar":
-        end = _calendar(o, spots, 90)
+    def __init__(self, cat, **kw):
+        super().__init__([f"cat-{cat}"], size=(7, 7), halign="center", **kw)
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        c = ctx.look.style(*path).color.hex
+        ctx.out.append(f'<circle cx="{x + w / 2:.2f}" cy="{y + h / 2:.2f}" r="{min(w, h) / 2:g}" fill="{c}"/>')
+
+
+class Picture(ui.Widget):
+    """A plate's preview: drawer.rs renders the plate to a texture
+    (`tex_w` px wide, 16:9) and shows it in a GtkPicture that keeps its
+    aspect; here the same composition is drawn in vectors."""
+    node = "picture"
+
+    def __init__(self, pid, theme, tex_w, card=False, label=None, in_grid=False, **kw):
+        super().__init__(**kw)
+        self.pid, self.theme, self.card, self.label, self.in_grid = pid, theme, card, label, in_grid
+        self.tex = (tex_w, round(tex_w * 9 / 16))
+
+    def content_nat(self, ctx, path):
+        return self.tex[0]
+
+    def content_min(self, ctx, path):
+        return 0.0
+
+    def content_h(self, ctx, path, w):
+        # GtkPicture's height for a width, keeping the texture's aspect. In
+        # a GtkGrid it is measured at its minimum (its size request): the
+        # catalog's 156 px wide previews stand 88 px tall in wider cards.
+        if self.in_grid:
+            w = self.size[0]
+        return math.ceil(w * self.tex[1] / self.tex[0] - 1e-6)
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        if y > getattr(ctx, "clip_bottom", math.inf):
+            return  # scrolled out of sight
+        # ContentFit::Contain, centered.
+        k = min(w / self.tex[0], h / self.tex[1])
+        pw, ph = self.tex[0] * k, self.tex[1] * k
+        ctx.out.append(plate(self.pid, self.theme, x + (w - pw) / 2, y + (h - ph) / 2, pw, ph, self.card, self.label))
+        DRAWN_PLATES.add(self.pid)
+
+
+class Serif(ui.Label):
+    """`.species-latin`: a label in the serif face (Noto Serif Bold Italic
+    here, as fontconfig gives it), ellipsized."""
+
+    FAM = "dpnoto"
+
+    def _w(self, s, size):
+        return FONTS[self.FAM].width(s, size)
+
+    def content_nat(self, ctx, path):
+        return self._w(self.text, self._font(ctx, path)[0])
+
+    def content_min(self, ctx, path):
+        return self._w(ui.ELLIPSIS, self._font(ctx, path)[0])
+
+    def content_h(self, ctx, path, w):
+        f = FONTS[self.FAM]
+        return math.ceil(self._font(ctx, path)[0] * (f.ascent + f.descent))
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        st = ctx.look.style(*path)
+        size, f = st.font_size, FONTS[self.FAM]
+        s = self.text
+        while s and self._w(s, size) > w + 0.01:
+            s = s[:-2] + ui.ELLIPSIS if len(s) > 1 else ""
+        lh = size * (f.ascent + f.descent)
+        base = y + (h - math.ceil(lh)) / 2 + f.ascent * size
+        ctx.out.append(ftext(round(x, 1), round(base, 1), s, self.FAM, size, st.color.hex))
+
+
+class Ring(ui.Button):
+    """A `.tile.selected` button: look.css rings it with `box-shadow: 0 0 0
+    1px @ba_accent` outside its border, which herokit's widgets don't draw."""
+
+    def draw(self, ctx, path, x, y, w, h):
+        st = self.style(ctx, path)
+        for dx, dy, blur, spread, c in st.shadows:
+            if not blur and spread and not dx and not dy:
+                rx = min(st.radius, h / 2) + spread / 2
+                ctx.out.append(f'<rect x="{x - spread / 2:.1f}" y="{y - spread / 2:.1f}" width="{w + spread:.1f}" '
+                               f'height="{h + spread:.1f}" rx="{rx:g}" fill="none" {c.paint("stroke")} '
+                               f'stroke-width="{spread:g}"/>')
+        super().draw(ctx, path, x, y, w, h)
+
+
+def button(child, cls=(), **kw):
+    cls = cls.split() if isinstance(cls, str) else list(cls)
+    return (Ring if "selected" in cls else kit.Button)(child, cls, **kw)
+
+
+class Scroll(ui.Widget):
+    """The drawer's GtkScrolledWindow: its content, cut at `max_h` (the
+    panel may be at most 80% of the screen tall)."""
+    node = "scrolledwindow"
+
+    def __init__(self, child, **kw):
+        super().__init__(**kw)
+        self.child, self.max_h = child, math.inf
+
+    def content_nat(self, ctx, path):
+        return self.child.nat_w(ctx, path)
+
+    def content_min(self, ctx, path):
+        return 0.0
+
+    def content_h(self, ctx, path, w):
+        return min(self.child.height(ctx, path, w), self.max_h)
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        full = self.child.height(ctx, path, w)
+        if full <= h + 0.5:
+            self.child.draw(ctx, path, x, y, w, full)
+            return
+        ui._ids += 1
+        cid = f"dpscroll{ui._ids}"
+        ctx.out.append(f'<clipPath id="{cid}"><rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}"/></clipPath>'
+                       f'<g clip-path="url(#{cid})">')
+        ctx.clip_bottom = y + h
+        self.child.draw(ctx, path, x, y, w, full)
+        ctx.clip_bottom = math.inf
+        ctx.out.append("</g>")
+
+
+def grid(cells, cols, col_spacing, row_spacing):
+    """A GtkGrid with homogeneous columns, filled row by row (None leaves a
+    cell empty)."""
+    rows = [cells[i:i + cols] for i in range(0, len(cells), cols)]
+    rows[-1] = rows[-1] + [None] * (cols - len(rows[-1]))
+    return kit.VBox([kit.HBox([c if c is not None else kit.Space() for c in r], col_spacing, homogeneous=True)
+                     for r in rows], row_spacing)
+
+
+class Flow(ui.Box):
+    """A GtkFlowBox: as many children to a line as fit (at most
+    `per_line`), in aligned columns, the extra width shared out."""
+
+    def __init__(self, children, per_line, col_spacing, row_spacing, **kw):
+        kids = [kit.VBox([c], 0, node="flowboxchild") for c in children]
+        super().__init__("v", kids, row_spacing, node="flowbox", **kw)
+        self.kids, self.per_line, self.cs = kids, per_line, col_spacing
+
+    def _lines(self, ctx, path, w):
+        nat = [k.nat_w(ctx, path) for k in self.kids]
+        for n in range(min(self.per_line, len(self.kids)), 0, -1):
+            cols = [max(nat[i] for i in range(c, len(nat), n)) for c in range(n)]
+            if sum(cols) + self.cs * (n - 1) <= w + 0.01 or n == 1:
+                extra = (w - sum(cols) - self.cs * (n - 1)) / n
+                return n, [c + extra for c in cols]
+
+    def content_nat(self, ctx, path):
+        return sum(k.nat_w(ctx, path) for k in self.kids) + self.cs * (len(self.kids) - 1)
+
+    def content_h(self, ctx, path, w):
+        n, cols = self._lines(ctx, path, w)
+        hs = [max(k.height(ctx, path, cols[j]) for j, k in enumerate(self.kids[i:i + n]))
+              for i in range(0, len(self.kids), n)]
+        return sum(hs) + self.spacing * (len(hs) - 1)
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        n, cols = self._lines(ctx, path, w)
+        cy = y
+        for i in range(0, len(self.kids), n):
+            line = self.kids[i:i + n]
+            lh = max(k.height(ctx, path, cols[j]) for j, k in enumerate(line))
+            cx = x
+            for j, k in enumerate(line):
+                k.draw(ctx, path, cx, cy, cols[j], lh)
+                cx += cols[j] + self.cs
+            cy += lh + self.spacing
+
+
+def label(text, cls=(), **kw):
+    """bar_anchor::widgets::label."""
+    return kit.Label(text, cls, **kw)
+
+
+def wrapped(text, cls=()):
+    return kit.Label(text, cls, wrap=True)
+
+
+def ellipsized(text, cls=(), **kw):
+    return kit.Label(text, cls, ellipsize=True, **kw)
+
+
+class Desk:
+    """What the drawer shows: the active plate, the theme, the card, the
+    pin, which plate is on the desktop, and the calendar's month and day."""
+
+    def __init__(self, plate, theme="nord", current=None, pinned=False, card=True, month=11, day=10):
+        self.plate, self.theme, self.current, self.pinned = plate, theme, current, pinned
+        self.card, self.month, self.day = card, month, day
+
+
+def header(d: Desk):
+    """Board::update_header: the leaf lamp, the plate and theme, the chip."""
+    tone, chip = ("caution", "pinned") if d.pinned else ("go", "active")
+    who = kit.VBox([label("DAYPRESS", "brand"),
+                    ellipsized(f'{ALMANAC[d.plate]["latin"]} ({d.theme})', "sub")], 0, hexpand=True, valign="center")
+    return kit.HBox([label(LEAF, ["lamp", tone], valign="center"), who,
+                     label(chip, ["chip", tone], valign="center")], 10, "header")
+
+
+def today(d: Desk):
+    """Board::render_today."""
+    p = ALMANAC[d.plate]
+    frame = kit.VBox([Picture(d.plate, d.theme, 384, card=d.card, label=f'DAYPRESS - NO. {p["number"]:03d}',
+                              size=(362, 204))], 0, "preview-frame")
+    titles = kit.VBox([Serif(p["latin"], "species-latin", ellipsize=True),
+                       ellipsized(f'{p["common"]} - {p["family"]}', "species-common")], 1, hexpand=True)
+    badge = kit.HBox([Icon(p["category"]), label(CAT_LABEL[p["category"]])], 4, "badge", valign="start")
+    card = kit.VBox([kit.HBox([titles, badge], 8),
+                     label("IDENTIFICATION", "key-tag"), wrapped(p["id_key"], "species-meta"),
+                     label("FIELD NOTE", "key-tag"), wrapped(p["note"], "species-meta")], 6, "card")
+    acts = kit.HBox([
+        kit.Button("Next", spot="today:next"),
+        kit.Button("Unpin" if d.pinned else "Pin", ["active"] if d.pinned else [], spot="today:pin"),
+        kit.Button("Card On" if d.card else "Card Off", ["active"] if d.card else [], spot="today:card"),
+        kit.Button("Flag", "stop", spot="today:flag"),
+    ], 6, "actions", homogeneous=True)
+    themes = kit.HBox([kit.Button(name, ["pill"] + (["active"] if slug == d.theme else []), spot=f"today:theme:{slug}")
+                       for slug, name in THEMES], 4, homogeneous=True)
+    return [frame, card, acts, label("THEME PRESET", "section"), themes]
+
+
+def calendar(d: Desk):
+    """Board::render_calendar, on d.month with d.day selected."""
+    months = []
+    for m, (short, _, _, cats) in enumerate(MONTHS, 1):
+        count = sum(m in p["months"] for p in ALMANAC.values())
+        inner = kit.VBox([kit.HBox([label(short, "month-short", hexpand=True), label(str(count), "month-count")], 4),
+                          kit.HBox([Icon(c) for c in cats[:4]], 3)], 4)
+        months.append(button(inner, ["tile", "month-tile"] + (["selected"] if m == d.month else []),
+                             spot=f"month:{short.lower()}"))
+    short, name, focus, _ = MONTHS[d.month - 1]
+    days = [label(h, "cal-head", xalign=0.5) for h in "SMTWTFS"]
+    first = (datetime.date(YEAR, d.month, 1).weekday() + 1) % 7  # from Sunday
+    ndays = (datetime.date(YEAR + d.month // 12, d.month % 12 + 1, 1) - datetime.date(YEAR, d.month, 1)).days
+    days += [None] * first
+    for day in range(1, ndays + 1):
+        p = BY_SLOT.get(f"{d.month:02d}-{day:02d}")
+        cls = ["tile", "day-tile"]
+        if (d.month, day) == TODAY:
+            cls.append("go")
+        if day == d.day:
+            cls.append("selected")
+        if p is None:
+            cls.append("empty-day")
+        mark = Dot(p["category"]) if p else label("-", "dim")
+        num = label(str(day), "day-num", xalign=0.5)
+        days.append(button(kit.VBox([num, mark], 1, halign="center"), cls, spot=f"day:{day}"))
+    p = BY_SLOT.get(f"{d.month:02d}-{d.day:02d}")
+    if p:
+        frame = kit.VBox([Picture(p["id"], d.theme, 144, size=(132, 74))], 0, "preview-frame")
+        info = kit.VBox([
+            label(f'{short} {d.day:02d} - Plate #{p["number"]:03d}', "key-tag"),
+            ellipsized(p["latin"], "species-common"), ellipsized(p["common"], "species-meta"),
+            kit.HBox([kit.Button("Apply Today", spot="calendar:apply"), kit.Button("Pin", spot="calendar:pin")],
+                     6, "actions"),
+        ], 3, hexpand=True)
+        detail = kit.HBox([frame, info], 10, "card")
     else:
-        end = _catalog(o, spots, 90)
+        n = sum(d.month in q["months"] for q in ALMANAC.values())
+        detail = kit.HBox([wrapped(f'{short} {d.day:02d}: no fixed plate assigned yet ({n} curated '
+                                   f'{"plate matches" if n == 1 else "plates match"} {name}). '
+                                   "Seasonal picks rotate dynamically here.", "species-meta")], 10, "card")
+    return [grid(months, 4, 6, 6), label(f"{name.upper()} {YEAR} - {focus}", "section"), grid(days, 7, 4, 4), detail]
 
-    if end > BODY_MAX:
-        PICS[0] += 1
-        cid = f"dpclip-{tab.lower()}-{PICS[0]}"
-        o.insert(body_at, f'<clipPath id="{cid}"><rect x="0" y="88" width="{DRAWER_W}" height="{BODY_MAX - 88}"/></clipPath><g clip-path="url(#{cid})">')
-        o.append("</g>")
-        end = BODY_MAX
 
-    foot = end + 24
-    o.append(f'<line x1="{PAD}" y1="{foot - 15}" x2="{PAD + IW}" y2="{foot - 15}" stroke="{PANEL_LINE}"/>')
-    o.append(tx(PAD + 4, foot, "1-3 tabs \u00b7 n next \u00b7 p pin \u00b7 f flag \u00b7 c card \u00b7 Esc close", 10.5, DIM))
-    h = foot + 12
+def catalog(d: Desk):
+    """Board::render_catalog, on All, page one."""
+    bias = []
+    for cat in CATS:
+        segs = [kit.Button(f"{w}x", ["bias-seg"] + (["active"] if w == 1 else [])) for w in range(3)]
+        bias.append(kit.HBox([Icon(cat), label("Leaf" if cat == "leaf" else CAT_LABEL[cat], "small", hexpand=True),
+                              *segs], 4, "well bias-row"))
+    filters = Flow([kit.Button(f, ["pill"] + (["active"] if f == "All" else []))
+                    for f in ["All"] + [CAT_LABEL[c] for c in CATS] + ["Flagged"]], 6, 4, 4)
+    shown = ORDER[:16]
+    head = kit.HBox([label(f"PLATES (1-{len(shown)} OF {len(ORDER)})", "section", hexpand=True),
+                     # Page one of three: there is nothing earlier.
+                     kit.Button("\u2039", ["pill", ":disabled"]), kit.Button("\u203a", "pill")], 6)
+    cards = []
+    for pid in shown:
+        p = ALMANAC[pid]
+        meta = kit.HBox([Icon(p["category"], 12),
+                         ellipsized(f'#{p["number"]:03d} {p["common"]}', "species-meta", max_chars=16, hexpand=True)], 4)
+        body = kit.VBox([Picture(pid, d.theme, 160, size=(156, 88), in_grid=True),
+                         ellipsized(p["latin"], "species-common", max_chars=18), meta], 4)
+        cards.append(kit.Button(body, ["tile", "plate-card"] + (["go"] if pid == d.current else []),
+                                spot=f"plate:{pid}"))
+    return [label("REPRESENTATION BIAS", "section"), grid(bias, 2, 6, 6), filters, head, grid(cards, 2, 8, 8)]
 
-    plate = ALMANAC[plate_id]
-    chip_c = AMBER if pinned else GO
-    chip_txt = "pinned" if pinned else "active"
-    sub_txt = _fit(f'{plate["latin"]} ({theme})', 30)
-    head = [
-        f'<rect width="{DRAWER_W}" height="{h}" rx="16" fill="{PANEL}" stroke="{PANEL_LINE}" filter="url(#shadow)"/>',
-        g_leaf(PAD + 8, 27, chip_c, 0.95),
-        tx(PAD + 26, 24, "DAYPRESS", 12, NAME, 700, attrs='letter-spacing="2"'),
-        tx(PAD + 26, 39, sub_txt, 11, DIM),
-        f'<rect x="{PAD + IW - 58}" y="17" width="58" height="19" rx="9.5" fill="{chip_c}" fill-opacity=".14"/>',
-        tx(PAD + IW - 29, 30, chip_txt, 10, chip_c, 700, "middle"),
-    ]
-    return "".join(head + o), h, spots
+
+def panel(d: Desk, tab: str) -> kit.Drawn:
+    body = {"Today": today, "Calendar": calendar, "Catalog": catalog}[tab](d)
+    scroll = Scroll(kit.VBox(body, 10))
+    kids = [header(d), kit.tabs(TABS, tab), scroll, kit.footer(hints=HINTS)]
+    # The drawer is as wide as its widest minimum: the six theme pills, as
+    # wide as the widest of them, make Today 412 px (stage.rs).
+    w = DRAWER_W
+    if tab == "Today":
+        ctx, path = ui.Ctx(LOOK), PANEL_PATH + ("scrolledwindow", "box", "box")
+        # GTK sizes a label in whole pixels.
+        pill = max(math.ceil(kit.Button(n, "pill").nat_w(ctx, path)) for _, n in THEMES)
+        st = LOOK.style(*PANEL_PATH)
+        w = max(w, 6 * pill + 5 * 4 + st.padding[1] + st.padding[3] + 2 * st.border[0])
+    p = kit.Panel(LOOK, "daypress", w, kids, spacing=10)
+    h = p.box.height(ui.Ctx(LOOK), (PANEL_PATH[0],), w)
+    if h > MAX_H:
+        scroll.max_h = scroll.child.height(ui.Ctx(LOOK), PANEL_PATH + ("scrolledwindow",),
+                                           w - sum(p.box.frame(p.box.style(ui.Ctx(LOOK), (PANEL_PATH[0],)))[1::2])) \
+            - (h - MAX_H)
+    # The plates a look draws, for its defs.
+    DRAWN_PLATES.clear()
+    drawn = p.draw()
+    drawn.plates = set(DRAWN_PLATES)
+    return drawn
+
+
+DRAWN_PLATES: set = set()
+look = panel
+
+
+# The story's moments. Nov 10 resolves to Cedrus libani from the seasonal
+# pool, and nothing is applied yet; Dec 1 is the yew's dated slot. What each
+# drawer says was checked against `daypress-board --shot` run on these
+# states (an isolated config and state, the clock set to Nov 10 14:32).
+FRESH = Desk("cedrus-libani")
+DECEMBER = Desk("cedrus-libani", month=12, day=1)
+APPLIED = Desk("taxus-baccata", current="taxus-baccata", month=12, day=1)
+PAPER = Desk("taxus-baccata", "warm-paper", current="taxus-baccata", month=12, day=1)
+PINNED = Desk("taxus-baccata", "warm-paper", current="taxus-baccata", pinned=True, month=12, day=1)
+
+def standalone(d: Desk, tab: str) -> kit.Drawn:
+    """A look that carries its own plates and faces, for dot-files' tour
+    and `preview.py --panel`."""
+    for k in USED:
+        USED[k].clear()
+    out = look(d, tab)
+    out.svg = f"<style>{font_faces()}</style>" + plate_defs(out.plates, icon_defs()) + out.svg
+    return out
+
+
+# Each look by name, for `preview.py --panel daypress today` in dot-files.
+PANELS = {
+    "today": lambda: standalone(FRESH, "Today"),
+    "calendar": lambda: standalone(FRESH, "Calendar"),
+    "december": lambda: standalone(DECEMBER, "Calendar"),
+    "catalog": lambda: standalone(FRESH, "Catalog"),
+    "applied": lambda: standalone(APPLIED, "Today"),
+    "paper": lambda: standalone(PAPER, "Today"),
+    "pinned": lambda: standalone(PINNED, "Today"),
+}
+
+
+def drawn(tab: str) -> kit.Drawn:
+    """One look for dot-files' tour: "Today", "Calendar" or "Catalog" as the
+    drawer first opens on the desk."""
+    return standalone(FRESH, tab)
+
+
+def draw_drawer(tab: str):
+    """(svg, height, spots) of drawn(tab), spots as (x, y, w, h) in the
+    drawer's own coordinates: tab:<name>, today:<next|pin|card|flag>,
+    today:theme:<slug>, month:<mon>, day:<n>, calendar:<apply|pin>."""
+    d = drawn(tab)
+    return d.svg, d.h, d.spots
 
 
 def center(spot):
     x, y, w, h = spot
-    return (x + w / 2, y + h / 2)
+    return x + w / 2, y + h / 2
 
 
 # ---- end of the panel ----
-# Everything above this line is self-contained for dot-files (`docs/bar/apps.py`).
+# dot-files' bar hero (docs/bar/apps.py) runs everything above this line
+# to draw the panel in its own tour, so keep the panel's code above it and
+# the story below it.
 
-W, H, T = 1280, 720, 20.0
-OPEN = 1.10
-CLICK_LAMP = 1.00
-CLICK_NEXT = 3.60
-CLICK_CAL = 6.20
-CLICK_CAT = 9.00
-CLICK_TODAY = 11.60
-CLICK_PAPER = 12.80
-CLICK_PIN = 15.20
-CLICK_OUT = 17.00
-CLOSED = 17.45
-TIP_ON = 17.65
-TIP_OFF = 19.35
-LAG = 0.10
+from bar import H as DESK_H, W as DESK_W  # noqa: E402
+from svgkit import at  # noqa: E402
 
-STILL_T = None
-STILL_OUT = None
-if __name__ == "__main__" and len(sys.argv) >= 4 and sys.argv[1] == "--still":
-    STILL_T = float(sys.argv[2])
-    STILL_OUT = Path(sys.argv[3])
+T = 19.0  # loop seconds
+CLICK_LAMP, OPEN = 1.0, 1.08
+CLICK_CAL = 2.8
+CLICK_DEC = 4.4
+CLICK_APPLY = 6.0
+CLICK_TODAY = 8.0
+CLICK_PAPER = 9.6
+CLICK_PIN = 11.4
+CLICK_OUT = 13.0
+LAG = 0.25  # a click runs a `daypress` command, which renders the plate
+FADE = 2.0  # awww's fade (the default apply_cmd)
+RISE = 13.5  # the camera rises to the card on the desk
+BACK = 16.6  # and comes back down
+UNPIN_AT = 15.0  # the loop's seam, out of sight: the pin and the plate go
+CLEAR = 17.8
+STILL = 9.0  # reduced motion: Today with the yew on the desk
 
-USE_SYMBOLS = True
-out, kfs = [], []
+ALT = (
+    "A dark desktop under a floating waybar of frosted pills, with a dim leaf among its lamps. A click on the "
+    "leaf opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info "
+    "Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. "
+    "Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a "
+    "click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop "
+    "from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the "
+    "drawer and the desktop alike, and Pin turns the leaf amber with the word pin. The drawer closes and the "
+    "view rises to the plate's card on the desktop."
+)
 
+hero = kit.Hero(T, STILL, ALT, changes={
+    # `daypress bar` prints "<leaf> pin" in the pinned class while pinned.
+    "custom/daypress": [(CLICK_PIN + LAG, "pin"), (UNPIN_AT, "armed")],
+})
+# The camera: the lamps, the drawer above them and the plate's branch, a
+# faithful crop of the 1920x1080 desk; then up to the card.
+VIEW = kit.View(612, DESK_H - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
+CARD = kit.View(16, 52, 1200)
+hero.view(VIEW)
+hero.view(CARD, RISE)
+hero.view(VIEW, BACK)
 
-def add(s):
-    out.append(s)
-
-
-def pct(sec):
-    return f"{max(0.0, min(100.0, sec / T * 100)):.2f}%"
-
-
-def _eval_scalar(pts, t):
-    if t <= pts[0][0]:
-        return float(pts[0][1])
-    for i in range(1, len(pts)):
-        t0, v0 = pts[i - 1]
-        t1, v1 = pts[i]
-        if t <= t1:
-            if t1 == t0:
-                return float(v1)
-            u = (t - t0) / (t1 - t0)
-            return float(v0) + u * (float(v1) - float(v0))
-    return float(pts[-1][1])
-
-
-def _eval_str(pts, t):
-    best = pts[0][1]
-    for pt_t, val in pts:
-        if t >= pt_t:
-            best = val
-    return best
+# The wallpaper: the desk's gradient until Apply Today, then the plate as
+# `daypress apply` renders it at the desk's size, with the day on its card.
+DATE = "NOV 10 - NO. 001"
+APPLY = CLICK_APPLY + LAG
+REGRADE = CLICK_PAPER + LAG
 
 
-def frames(pts):
-    name = f"k{len(kfs)}"
-    rows = " ".join(f"{pct(t)} {{ {d}; }}" for t, d in pts)
-    kfs.append(f"@keyframes {name} {{ {rows} }}")
-    return name
+def wallpaper(theme, spans):
+    name = hero.svg.keyframes("opacity", fade_points(spans))
+    hero.svg.add(f'<g class="a" style="animation-name:{name}" opacity="{1 if at(spans, STILL) else 0}">')
+    hero.svg.add(plate("taxus-baccata", theme, 0, 0, DESK_W, DESK_H, True, DATE))
+    hero.svg.add("</g>")
 
 
-def anim(prop, pts):
-    return frames([(t, f"{prop}: {v}") for t, v in pts])
-
-
-def _fade_pts(spans, ramp=0.16, out_ramp=None):
-    out_ramp = ramp if out_ramp is None else out_ramp
-    pts = []
-    for s, e in spans:
-        if s <= 0:
-            pts.append((0, 1))
-        else:
-            if not pts:
-                pts.append((0, 0))
-            pts += [(s, 0), (s + ramp, 1)]
-        if e >= T:
-            pts.append((T, 1))
-        else:
-            pts += [(e, 1), (e + out_ramp, 0)]
-    if pts[-1][0] < T:
-        pts.append((T, 0))
+def fade_points(spans):
+    pts = [(0.0, "0")]
+    for a, b in spans:
+        pts += [(a, "0"), (a + FADE, "1"), (b, "1"), (b + 0.6, "0")]
     return pts
 
 
-def fade(spans, ramp=0.16, out_ramp=None):
-    pts = _fade_pts(spans, ramp, out_ramp)
-    if STILL_T is not None:
-        return ("", _eval_scalar(pts, STILL_T))
-    return (anim("opacity", pts), None)
+hero.svg.add(plate_defs({"taxus-baccata", "cedrus-libani"}, icon_defs()))
+wallpaper("nord", [(APPLY, REGRADE + FADE)])
+wallpaper("warm-paper", [(REGRADE, CLEAR)])
 
+# The drawer.
+fresh, cal, dec = look(FRESH, "Today"), look(FRESH, "Calendar"), look(DECEMBER, "Calendar")
+dec_applied, applied = look(APPLIED, "Calendar"), look(APPLIED, "Today")
+paper, pinned = look(PAPER, "Today"), look(PINNED, "Today")
+drawer = hero.panel("custom/daypress", [
+    (0.0, fresh), (CLICK_CAL + 0.05, cal), (CLICK_DEC + 0.05, dec), (APPLY, dec_applied),
+    (CLICK_TODAY + 0.05, applied), (REGRADE, paper), (CLICK_PIN + LAG, pinned)], OPEN, CLICK_OUT + 0.05)
+hero.click(CLICK_LAMP, "custom/daypress")
+for t, spot in [(CLICK_CAL, "tab:calendar"), (CLICK_DEC, "month:dec"), (CLICK_APPLY, "calendar:apply"),
+                (CLICK_TODAY, "tab:today"), (CLICK_PAPER, "today:theme:warm-paper"), (CLICK_PIN, "today:pin")]:
+    hero.click(t, drawer.point(spot, t))
+    hero.press(drawer, spot, t)
+hero.click(CLICK_OUT, (820, 640))
+# The cursor steps off the card while the camera is up.
+hero.hover(RISE + 0.8, (CARD.x + 1130, CARD.y + 640))
+hero.rest = hero.to_canvas((900, 760), 0)
 
-def group(spec, shown=True, extra=""):
-    kname, val = spec
-    if STILL_T is not None:
-        op = val if val is not None else (1 if shown else 0)
-        ex = f' style="{extra}"' if extra else ""
-        add(f'<g opacity="{op:.3f}"{ex}>')
-    else:
-        add(f'<g class="a" style="animation-name:{kname};{extra}" opacity="{1 if shown else 0}">')
-
-
-def press_style(t):
-    pts = [(0, 0), (t - 0.01, 0), (t, 1), (t + 0.3, 0), (T, 0)]
-    if STILL_T is not None:
-        return f'opacity="{_eval_scalar(pts, STILL_T):.3f}"'
-    return f'class="a" style="animation-name:{anim("opacity", pts)}" opacity="0"'
-
-
-def song_defs():
-    lanterns = ""
-    for x, y, s in [(26, 40, 1.0), (54, 28, 1.25), (78, 46, 0.85)]:
-        lanterns += (
-            f'<line x1="{x}" y1="0" x2="{x}" y2="{y - 9 * s:.1f}" stroke="#2e2235" stroke-width="1.2"/>'
-            f'<circle cx="{x}" cy="{y}" r="{18 * s:.1f}" fill="url(#glow)"/>'
-            f'<rect x="{x - 6 * s:.1f}" y="{y - 9 * s:.1f}" width="{12 * s:.1f}" height="{18 * s:.1f}" rx="{5 * s:.1f}" fill="{AMBER}"/>'
-        )
-    return (
-        '<linearGradient id="dusk" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" stop-color="#3b2b4a"/><stop offset=".7" stop-color="#b8706a"/><stop offset="1" stop-color="#d08770"/></linearGradient>'
-        '<radialGradient id="glow"><stop offset="0" stop-color="#ebcb8b" stop-opacity=".55"/><stop offset="1" stop-color="#ebcb8b" stop-opacity="0"/></radialGradient>'
-        '<clipPath id="art"><rect width="100" height="100" rx="7"/></clipPath>'
-        f'<symbol id="song" viewBox="0 0 100 100"><g clip-path="url(#art)"><rect width="100" height="100" fill="url(#dusk)"/>{lanterns}'
-        '<path d="M0,74 Q22,64 44,72 T100,68 V100 H0 Z" fill="#2e2235"/></g></symbol>'
-    )
-
-
-def g_bell(cx, cy, c):
-    return (
-        f'<path d="M{cx - 5.5},{cy + 3.5} L{cx - 5.5},{cy - 1} Q{cx - 5.5},{cy - 6.5} {cx},{cy - 6.5} '
-        f'Q{cx + 5.5},{cy - 6.5} {cx + 5.5},{cy - 1} L{cx + 5.5},{cy + 3.5} L{cx + 7},{cy + 5} L{cx - 7},{cy + 5} Z" fill="{c}"/>'
-        f'<circle cx="{cx}" cy="{cy + 7}" r="1.8" fill="{c}"/>'
-    )
-
-
-def g_speaker(cx, cy, c):
-    return (
-        f'<path d="M{cx - 7},{cy - 2.5} L{cx - 4},{cy - 2.5} L{cx},{cy - 6} L{cx},{cy + 6} L{cx - 4},{cy + 2.5} L{cx - 7},{cy + 2.5} Z" fill="{c}"/>'
-        f'<path d="M{cx + 3},{cy - 3} Q{cx + 5.5},{cy} {cx + 3},{cy + 3} M{cx + 5.5},{cy - 5.5} Q{cx + 10},{cy} {cx + 5.5},{cy + 5.5}" fill="none" stroke="{c}" stroke-width="1.5" stroke-linecap="round"/>'
-    )
-
-
-def plate_symbol_defs():
-    specs = [
-        ("amanita-muscaria", "nord"),
-        ("taxus-baccata", "nord"),
-        ("taxus-baccata", "warm-paper"),
-        ("opuntia-engelmannii", "nord"),
-        ("sarcoscypha-coccinea", "nord"),
-    ]
-    out_s = []
-    for pid, th in specs:
-        _, vb, inner = plate_layers(pid, th)
-        out_s.append(f'<symbol id="{symbol_id(pid, th)}" viewBox="{vb}" preserveAspectRatio="xMidYMid slice">{inner}</symbol>')
-    return "".join(out_s)
-
-
-css = f"""
-text {{ white-space: pre; }}
-.a {{ animation-duration: {T}s; animation-iteration-count: infinite; animation-timing-function: linear; animation-fill-mode: both; }}
-@media (prefers-reduced-motion: reduce) {{
-  .a {{ animation: none !important; }}
-  #cursor, .ripple {{ display: none; }}
-}}
-"""
-
-add(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" font-family="{FONT}" xml:space="preserve" role="img" aria-label="{esc(ALT)}">')
-STYLE_AT = len(out)
-add("")
-add(f"""<defs>
-<filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000" flood-opacity=".62"/></filter>
-<clipPath id="screen"><rect width="{W}" height="{H}" rx="18"/></clipPath>
-{song_defs()}
-{plate_symbol_defs()}
-</defs>""")
-add('<g clip-path="url(#screen)">')
-
-# ---------------------------------------------------------------- desktop wallpapers
-group(fade([(0, CLICK_NEXT + LAG), (19.35, T)], 0.35), shown=True)
-add(render_wallpaper_scene("amanita-muscaria", "nord", 0, 0, W, H, with_card=True, with_matte=True))
-add("</g>")
-
-group(fade([(CLICK_NEXT + LAG, CLICK_PAPER + LAG)], 0.35), shown=False)
-add(render_wallpaper_scene("taxus-baccata", "nord", 0, 0, W, H, with_card=True, with_matte=True))
-add("</g>")
-
-group(fade([(CLICK_PAPER + LAG, 19.35)], 0.35), shown=False)
-add(render_wallpaper_scene("taxus-baccata", "warm-paper", 0, 0, W, H, with_card=True, with_matte=True))
-add("</g>")
-
-# ---------------------------------------------------------------- floating bottom bar
-BAR_H, BAR_SIZE = 32, 12
-BAR_Y = H - BAR_H - 8
-CY = BAR_Y + BAR_H / 2
-MID = CY + BAR_SIZE * 0.36
-CW = 7.2
-GW = 11
-
-
-def pill(x, w, fill=PILL):
-    add(f'<rect x="{x:.1f}" y="{BAR_Y + 0.5}" width="{w:.1f}" height="{BAR_H - 1}" rx="10" fill="{fill}" fill-opacity=".93" stroke="{PILL_LINE}"/>')
-
-
-# Left pills: Workspaces + window title
-x = 8
-ws = [("1", True), ("2", False), ("3", False)]
-ws_w = 4 + len(ws) * (8 + CW + 8 + 2) + 4
-pill(x, ws_w)
-bx = x + 4
-for num, active in ws:
-    w = 8 + CW + 8
-    bx += 1
-    if active:
-        add(f'<rect x="{bx:.1f}" y="{BAR_Y + 4}" width="{w:.1f}" height="{BAR_H - 8}" rx="7" fill="{PILL_ON}"/>')
-    add(tx(bx + 8, MID, num, BAR_SIZE, BRIGHT if active else BAR_FG, attrs='fill-opacity=".75"'))
-    bx += w + 1
-x += ws_w + 6
-TITLE = "zsh \u00b7 daypress"
-title_w = 12 + len(TITLE) * CW + 12
-pill(x, title_w)
-add(tx(x + 12, MID, TITLE, BAR_SIZE, BRIGHT))
-LEFT_END = x + title_w
-
-# Right pills: tray, clock, desk, audio, lamps (with Daypress leaf), media pill
-x = W - 8
-tray_w = 10 + 3 * 14 + 2 * 8 + 10
-x -= tray_w
-pill(x, tray_w)
-for k, c in enumerate(["#81a1c1", PURPLE, "#5e81ac"]):
-    add(f'<rect x="{x + 10 + k * 22}" y="{CY - 7}" width="14" height="14" rx="4" fill="{c}" fill-opacity=".8"/>')
-
-CLOCK_STR = "Wed Dec 02  08:14"
-clock_w = 12 + len(CLOCK_STR) * CW + 12
-x -= 6 + clock_w
-pill(x, clock_w)
-add(tx(x + 12, MID, CLOCK_STR, BAR_SIZE, PURPLE))
-
-desk_w = 4 + (16 + GW) + (16 + 8) + 4
-x -= 6 + desk_w
-pill(x, desk_w)
-mx = x + 4 + 8 + GW / 2
-add(f'<g fill="none" stroke="{BAR_DIM}" stroke-width="1.5" stroke-linecap="round"><rect x="{mx - 2.8}" y="{CY - 7.5}" width="5.6" height="9.5" rx="2.8"/><path d="M{mx - 5.5},{CY - 1} a5.5,5.5 0 0 0 11,0 M{mx},{CY + 4.5} v3"/></g>')
-hx = x + 4 + 16 + GW + 8 + 4
-add(f'<path d="M{hx + 2},{CY - 5} l-5,5 l5,5" fill="none" stroke="{BAR_DIM}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>')
-
-vol_w = 16 + GW + CW + 3 * CW
-audio_w = 4 + vol_w + 4
-x -= 6 + audio_w
-pill(x, audio_w)
-add(g_speaker(x + 4 + 8 + 7, CY, FROST))
-add(tx(x + 4 + 8 + GW + CW, MID, "35%", BAR_SIZE, FROST))
-
-# Lamps: Roundhouse dot, Switchyard board, Waybill ring, Layover crescent, Daypress leaf, DND bell
-LAMP = 16 + GW
-lamps_w = 4 + 6 * LAMP + 4
-lx = x - 6 - lamps_w
-pill(lx, lamps_w)
-cx = [lx + 4 + LAMP / 2 + i * LAMP for i in range(6)]
-add(f'<circle cx="{cx[0]}" cy="{CY}" r="5.5" fill="{GO}"/>')
-add(f'<rect x="{cx[1] - 5}" y="{CY - 9}" width="10" height="18" rx="4" fill="none" stroke="{FROST}" stroke-width="1.4"/>')
-for dy in (-5, 0, 5):
-    add(f'<circle cx="{cx[1]}" cy="{CY + dy}" r="1.8" fill="{FROST}"/>')
-add(f'<circle cx="{cx[2]}" cy="{CY}" r="5.5" fill="none" stroke="{BAR_DIM}" stroke-width="1.6"/>')
-# Layover crescent
-add(f'<path d="M{cx[3] + 1.5},{CY - 6.5} A6.5,6.5 0 1 0 {cx[3] + 6.0},{CY + 3.0} A5.2,5.2 0 1 1 {cx[3] + 1.5},{CY - 6.5} Z" fill="{BAR_DIM}"/>')
-
-LEAF_X = cx[4]
-add(g_leaf(LEAF_X, CY, BAR_DIM, 1.05))
-group(fade([(OPEN, CLICK_PIN + LAG)], 0.08, 0.08), shown=False)
-add(g_leaf(LEAF_X, CY, GO, 1.05))
-add("</g>")
-group(fade([(CLICK_PIN + LAG, 19.35)], 0.08, 0.08), shown=False)
-add(g_leaf(LEAF_X, CY, AMBER, 1.05))
-add("</g>")
-
-add(g_bell(cx[5], CY, BAR_DIM))
-
-SONG_BAR = "Marlow Fen \u00b7 Paper Lanterns"
-w_med = 10 + 18 + 8 + len(SONG_BAR) * CW + 12
-px = lx - 6 - w_med
-pill(px, w_med)
-add(f'<use href="#song" x="{px + 10:.1f}" y="{CY - 9}" width="18" height="18"/>')
-add(tx(px + 36, MID, SONG_BAR, BAR_SIZE, AMBER))
-assert px - 6 >= LEFT_END, f"bar overflow by {LEFT_END - px + 6:.0f}px"
-
-# Leaf tooltip shown cleanly once pinned and drawer closes
-TIP = ["Taxus baccata (pinned)", "Dec 01 - Evergreens & Solstice \u00b7 warm-paper"]
-tip_w = 24 + max(len(s) for s in TIP) * 7.2
-tip_h = 20 + len(TIP) * 19
-tip_x = min(LEAF_X - tip_w / 2, W - 10 - tip_w)
-tip_y = BAR_Y - 10 - tip_h
-group(fade([(TIP_ON, TIP_OFF)], 0.14, 0.14), shown=False)
-add(f'<rect x="{tip_x:.1f}" y="{tip_y}" width="{tip_w:.1f}" height="{tip_h}" rx="10" fill="{BAR_PANEL}" stroke="{BAR_LINE}" filter="url(#shadow)"/>')
-for i, s in enumerate(TIP):
-    add(tx(tip_x + 12, tip_y + 25 + i * 19, s, 12, AMBER if i == 0 else DIM, 700 if i == 0 else 400))
-add("</g>")
-
-# ---------------------------------------------------------------- the drawer
-STATES = [
-    ("Today", "amanita-muscaria", "nord", False, (0, CLICK_NEXT + LAG)),
-    ("Today", "taxus-baccata", "nord", False, (CLICK_NEXT + LAG, CLICK_CAL + LAG)),
-    ("Calendar", "taxus-baccata", "nord", False, (CLICK_CAL + LAG, CLICK_CAT + LAG)),
-    ("Catalog", "taxus-baccata", "nord", False, (CLICK_CAT + LAG, CLICK_TODAY + LAG)),
-    ("Today", "taxus-baccata", "nord", False, (CLICK_TODAY + LAG, CLICK_PAPER + LAG)),
-    ("Today", "taxus-baccata", "warm-paper", False, (CLICK_PAPER + LAG, CLICK_PIN + LAG)),
-    ("Today", "taxus-baccata", "warm-paper", True, (CLICK_PIN + LAG, T)),
-]
-DRAWN = [(sp, *draw_drawer(tab, pid, th, pin)) for tab, pid, th, pin, sp in STATES]
-DH = max(d[2] for d in DRAWN)
-DX = min(max(10, LEAF_X - DRAWER_W / 2), W - 10 - DRAWER_W)
-DY = BAR_Y - 8 - DH
-
-spring_pts = [
-    (0, "translateY(26px) scale(.06)"), (OPEN - 0.01, "translateY(26px) scale(.06)"),
-    (OPEN + 0.10, "translateY(14px) scale(.5)"), (OPEN + 0.20, "translateY(4px) scale(.9)"),
-    (OPEN + 0.30, "translateY(-1px) scale(1.035)"), (OPEN + 0.42, "translateY(0) scale(.988)"),
-    (OPEN + 0.56, "scale(1.006)"), (OPEN + 0.72, "scale(1)"), (CLICK_OUT + 0.08, "scale(1)"),
-    (CLOSED, "translateY(14px) scale(.4)"), (T, "translateY(14px) scale(.4)"),
-]
-show_pts = [
-    (0, 0), (OPEN - 0.01, 0), (OPEN + 0.12, 0.85), (OPEN + 0.2, 1),
-    (CLICK_OUT + 0.08, 1), (CLOSED, 0), (T, 0),
-]
-
-if STILL_T is not None:
-    d_op = _eval_scalar(show_pts, STILL_T)
-    d_tr = "scale(1)" if (OPEN + 0.3 <= STILL_T <= CLICK_OUT + 0.1) else "translateY(14px) scale(.4)"
-    add(f'<g style="transform-origin:{LEAF_X:.1f}px {BAR_Y}px;transform:{d_tr}" opacity="{d_op:.3f}"><g transform="translate({DX:.1f},{DY:.1f})">')
-else:
-    k_sp = anim("transform", spring_pts)
-    k_sh = anim("opacity", show_pts)
-    add(f'<g class="a" style="animation-name:{k_sp},{k_sh};transform-origin:{LEAF_X:.1f}px {BAR_Y}px" opacity="0"><g transform="translate({DX:.1f},{DY:.1f})">')
-
-for i, ((start, end), svg, h, _) in enumerate(DRAWN):
-    span_end = end + 0.04 if i + 1 < len(DRAWN) else T
-    group(fade([(start, span_end)], 0.04, 0.01), shown=(i == 0))
-    add(f'<g transform="translate(0,{DH - h})">{svg}</g>')
-    add("</g>")
-
-
-def spot(idx, name):
-    _, _, h, sp = DRAWN[idx]
-    sx, sy = center(sp[name])
-    return (DX + sx, DY + DH - h + sy)
-
-
-def flash(idx, name, t_click):
-    _, _, h, sp = DRAWN[idx]
-    sx, sy, sw, sh = sp[name]
-    add(f'<rect x="{sx:.1f}" y="{sy + DH - h:.1f}" width="{sw:.1f}" height="{sh}" rx="7" fill="#fff" fill-opacity=".18" {press_style(t_click)}/>')
-
-
-flash(0, "today:next", CLICK_NEXT)
-flash(1, "tab:calendar", CLICK_CAL)
-flash(2, "tab:catalog", CLICK_CAT)
-flash(3, "tab:today", CLICK_TODAY)
-flash(4, "today:theme:paper", CLICK_PAPER)
-flash(5, "today:pin", CLICK_PIN)
-add("</g></g>")
-
-# ---------------------------------------------------------------- cursor + ripples
-home = (520, 440)
-outside = (420, 480)
-clicks = [
-    (CLICK_LAMP, (LEAF_X, CY)),
-    (CLICK_NEXT, spot(0, "today:next")),
-    (CLICK_CAL, spot(1, "tab:calendar")),
-    (CLICK_CAT, spot(2, "tab:catalog")),
-    (CLICK_TODAY, spot(3, "tab:today")),
-    (CLICK_PAPER, spot(4, "today:theme:paper")),
-    (CLICK_PIN, spot(5, "today:pin")),
-    (CLICK_OUT, outside),
-]
-
-for t_click, (rx, ry) in clicks:
-    op_pts = [(0, 0), (t_click - 0.01, 0), (t_click, 0.9), (t_click + 0.42, 0), (T, 0)]
-    sc_pts = [(0, "scale(.35)"), (t_click, "scale(.35)"), (t_click + 0.42, "scale(1.65)"), (T, "scale(1.65)")]
-    if STILL_T is None:
-        add(f'<circle class="a ripple" style="animation-name:{anim("opacity", op_pts)},{anim("transform", sc_pts)};transform-box:fill-box;transform-origin:center" cx="{rx:.1f}" cy="{ry:.1f}" r="16" fill="none" stroke="{FROST}" stroke-width="2.4" opacity="0"/>')
-
-
-def tr(p):
-    return f"translate({p[0] - 2:.1f}px, {p[1] - 3:.1f}px)"
-
-
-cur_pts = [(0, tr(home))]
-for t_click, pos in clicks:
-    cur_pts += [(t_click - 0.25, tr(pos)), (t_click + 0.14, tr(pos))]
-cur_pts.append((T, tr(home)))
-
-if STILL_T is not None:
-    add(f'<g id="cursor" transform="{_eval_str(cur_pts, STILL_T).replace("px", "")}">')
-else:
-    add(f'<g id="cursor" class="a" style="animation-name:{anim("transform", cur_pts)};animation-timing-function:cubic-bezier(.45,0,.25,1);transform:{tr(home)}">')
-add('<path d="M0,0 L0,21 L5.8,16 L9.8,24.5 L13.4,22.5 L9.4,14 L17,14 Z" fill="#eceff4" stroke="#1d2024" stroke-width="1.35" stroke-linejoin="round"/>')
-add("</g>")
-
-add("</g></svg>")
-out[STYLE_AT] = "<style>" + css + ("\n".join(kfs) if STILL_T is None else "") + "</style>"
-
-target = STILL_OUT if STILL_OUT is not None else Path(__file__).with_name("hero.svg")
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text("\n".join(out) + "\n", encoding="utf-8")
-print(f"wrote {target} ({sum(len(s) + 1 for s in out) // 1024} KB, {len(kfs)} keyframes)")
+out = hero.render()
+# The faces the plates' cards and the drawer's latin names use.
+out = out.replace("<style>\n", f"<style>\n{font_faces()}\n", 1)
+Path(__file__).with_name("hero.svg").write_text(out, encoding="utf-8")
+print(f"wrote hero.svg ({len(out) // 1024} KB); drawer {fresh.w:.0f}x{fresh.h:.0f}, calendar {cal.h:.0f}, "
+      f"december {dec.h:.0f}, applied {applied.h:.0f}")
