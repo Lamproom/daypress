@@ -1,7 +1,7 @@
 //! XDG directories with environment overrides for isolated testing.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
@@ -122,8 +122,24 @@ pub fn waybar_dir() -> PathBuf {
     config_home().join("waybar")
 }
 
+/// Where a package installs the plates: `daypress/plates` under each of
+/// `XDG_DATA_DIRS`, which is `/usr/local/share:/usr/share` when unset.
+fn system_plates(data_dirs: Option<&str>) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    data_dirs
+        .filter(|d| !d.is_empty())
+        .unwrap_or("/usr/local/share:/usr/share")
+        .split(':')
+        .filter(|d| d.starts_with('/'))
+        .map(|d| Path::new(d).join("daypress/plates"))
+        .collect()
+}
+
 /// Resolve the active plates directory (`DAYPRESS_PLATES_DIR` -> `config.plates_dir`
-/// -> `~/.local/share/daypress/plates` -> `./plates`).
+/// -> `~/.local/share/daypress/plates` -> a package's `/usr/share/daypress/plates`
+/// -> `./plates`).
 pub fn resolve_plates_dir(cfg: &Config) -> PathBuf {
     if let Some(p) = env_path("DAYPRESS_PLATES_DIR") {
         return p;
@@ -134,6 +150,12 @@ pub fn resolve_plates_dir(cfg: &Config) -> PathBuf {
     let installed = data_home().join("daypress/plates");
     if installed.join("almanac.toml").is_file() {
         return installed;
+    }
+    let data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    if let Some(dir) =
+        system_plates(data_dirs.as_deref()).into_iter().find(|d| d.join("almanac.toml").is_file())
+    {
+        return dir;
     }
     let local = PathBuf::from("plates");
     if local.join("almanac.toml").is_file() {
@@ -152,5 +174,18 @@ mod tests {
         assert_eq!(expand_tilde("~/Sites/daypress"), home.join("Sites/daypress"));
         assert_eq!(expand_tilde("~"), home);
         assert_eq!(expand_tilde("/tmp/daypress"), PathBuf::from("/tmp/daypress"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_packages_plates_in_the_data_dirs() {
+        let usual =
+            ["/usr/local/share/daypress/plates", "/usr/share/daypress/plates"].map(PathBuf::from);
+        assert_eq!(system_plates(None), usual);
+        assert_eq!(system_plates(Some("")), usual);
+        assert_eq!(
+            system_plates(Some("/opt/share:relative")),
+            [PathBuf::from("/opt/share/daypress/plates")]
+        );
     }
 }
