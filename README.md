@@ -70,9 +70,16 @@ The workspace has three crates:
 
 ---
 
-## Installation (Arch Linux)
+## Installation
 
-Runtime dependencies: `gtk4`, `gtk4-layer-shell`, `potrace`, `awww`, and a font for the species card (`ttf-liberation` is what it was drawn with; any installed font works).
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-daypress-bin
+daypress doctor
+```
+
+To build it instead, the runtime dependencies are `gtk4`, `gtk4-layer-shell`, `potrace`, `awww`, and a font for the species card (`ttf-liberation` is what it was drawn with; any installed font works).
 
 ```bash
 sudo pacman -S --needed gtk4 gtk4-layer-shell potrace awww ttf-liberation

@@ -23,13 +23,11 @@ platforms = ["linux"]
 planned = ["windows", "macos"]
 # Configured inside waybar/hyprland/switchyard packages directly.
 stow = ""
-# Install from a clean Arch machine, run in order.
-install = [
-  "sudo pacman -S --needed gtk4 gtk4-layer-shell potrace awww ttf-liberation",
-  "git clone https://github.com/Lamproom/daypress.git ~/Sites/daypress",
-  "cd ~/Sites/daypress && cargo build --release --locked",
-  "install -Dm755 target/release/daypress target/release/daypress-board -t ~/.local/bin/",
-  "install -Dm644 plates/* -t ~/.local/share/daypress/plates/",
+# Its package in Lamproom/pkgbuilds.
+package = "lamproom-daypress-bin"
+# Run once after the package is installed and its stow package is linked.
+setup = [
+  "daypress apply",
 ]
 # Run after installing to check the setup.
 check = [

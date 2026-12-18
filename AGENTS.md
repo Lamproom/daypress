@@ -37,14 +37,20 @@ Set all of these to test without touching the live desktop setup:
 
 Set `version` in `Cargo.toml`, run `cargo update --workspace`, write the release notes in `docs/releases/X.Y.Z.md` (plain words, what a user notices), commit as `chore(release): X.Y.Z`, then push a `vX.Y.Z` tag. `release.yml` calls bar-anchor's shared release workflow, which builds and publishes it with the plates in each archive. CI and the release build gtk4-layer-shell with bar-anchor's `gtk4-layer-shell` action.
 
-## Local install
+## The installed copy
+
+This desk runs the released package, `lamproom-daypress-bin` from
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
+release is published:
 
 ```sh
-lowprio cargo build --workspace --release --locked
-install -Dm755 target/release/daypress target/release/daypress-board -t ~/.local/bin/
-mkdir -p ~/.local/share/daypress/plates
-cp -a plates/. ~/.local/share/daypress/plates/
+gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
+paru -Sy --pkgbuilds && paru -S lamproom-daypress-bin
 ```
+
+Never copy a build into `~/.local/bin`: a shell would find that one and the
+bar the other. Test a build from `target/`, isolated as above.
+The plates come with it, in `/usr/share/daypress/plates`.
 
 ## Notes
 
