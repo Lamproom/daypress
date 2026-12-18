@@ -751,7 +751,8 @@ from bar import H as DESK_H, W as DESK_W  # noqa: E402
 from svgkit import at  # noqa: E402
 
 T = 19.0  # loop seconds
-CLICK_LAMP, OPEN = 1.0, 1.08
+HOVER = 0.5  # the arrow slides the desk drawer out, where a quiet leaf waits
+CLICK_LAMP, OPEN = 1.3, 1.38
 CLICK_CAL = 2.8
 CLICK_DEC = 4.4
 CLICK_APPLY = 6.0
@@ -768,19 +769,20 @@ CLEAR = 17.8
 STILL = 9.0  # reduced motion: Today with the yew on the desk
 
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, with a dim leaf among its lamps. A click on the "
-    "leaf opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info "
+    "A dark desktop under a floating waybar of frosted pills. The arrow in the bar slides out the quiet "
+    "lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info "
     "Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. "
     "Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a "
     "click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop "
     "from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the "
-    "drawer and the desktop alike, and Pin turns the leaf amber with the word pin. The drawer closes and the "
+    "drawer and the desktop alike, and Pin brings the leaf out into the bar, amber with the word pin. The drawer closes and the "
     "view rises to the plate's card on the desktop."
 )
 
 hero = kit.Hero(T, STILL, ALT, changes={
     # `daypress bar` prints "<leaf> pin" in the pinned class while pinned.
     "custom/daypress": [(CLICK_PIN + LAG, "pin"), (UNPIN_AT, "armed")],
+    "group/desk-drawer": [(HOVER, "open"), (CLICK_CAL, "closed")],
 })
 # The camera: the lamps, the drawer above them and the plate's branch, a
 # faithful crop of the 1920x1080 desk; then up to the card.
@@ -822,6 +824,7 @@ paper, pinned = look(PAPER, "Today"), look(PINNED, "Today")
 drawer = hero.panel("custom/daypress", [
     (0.0, fresh), (CLICK_CAL + 0.05, cal), (CLICK_DEC + 0.05, dec), (APPLY, dec_applied),
     (CLICK_TODAY + 0.05, applied), (REGRADE, paper), (CLICK_PIN + LAG, pinned)], OPEN, CLICK_OUT + 0.05)
+hero.hover(HOVER, "custom/desk-handle")
 hero.click(CLICK_LAMP, "custom/daypress")
 for t, spot in [(CLICK_CAL, "tab:calendar"), (CLICK_DEC, "month:dec"), (CLICK_APPLY, "calendar:apply"),
                 (CLICK_TODAY, "tab:today"), (CLICK_PAPER, "today:theme:warm-paper"), (CLICK_PIN, "today:pin")]:
