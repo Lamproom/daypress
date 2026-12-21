@@ -55,7 +55,7 @@ jobs:
           assert claimed == ["linux"], f"add CI for {claimed} before claiming it"
           PY
       - name: Libraries
-        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.1
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.3
         with:
           packages: potrace fonts-liberation libgtk-4-bin
       - name: Build

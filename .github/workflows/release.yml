@@ -13,7 +13,7 @@ jobs:
   # plates, README and LICENSE, and publishes with SHA256SUMS and the notes in
   # docs/releases/<version>.md.
   release:
-    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.1
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.3
     permissions:
       contents: write
     with:
