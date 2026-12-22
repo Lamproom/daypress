@@ -192,11 +192,11 @@
 }
 
 .cat-cactus {
-    color: #8fbcbb;
+    color: @ba_frost;
 }
 
 .cat-berry {
-    color: #d08770;
+    color: @ba_burn;
 }
 
 .cat-leaf {
