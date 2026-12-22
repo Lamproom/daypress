@@ -1,0 +1,5 @@
+name = "daypress"
+bins = ["daypress", "daypress-board"]
+build_args = ["-p", "daypress", "-p", "daypress-board"]
+include = ["plates"]
+notes_file = "docs/releases/{version}.md"

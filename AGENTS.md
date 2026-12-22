@@ -25,7 +25,7 @@ Set all of these to test without touching the live desktop setup:
 - `DAYPRESS_RUNTIME_DIR`: keep the path short (it holds a socket). While it is set the board leaves other apps' drawers alone.
 - `DAYPRESS_APPLY_CMD=true`: replaces `apply_cmd`, so `awww` never runs
 
-`crates/daypress/tests/cli.rs` drives the CLI this way and `.github/scripts/board-shots.sh <bin dir> [out dir]` draws the drawer.
+`crates/daypress/tests/cli.rs` drives the CLI this way and `tools/board-shots.sh <bin dir> [out dir]` draws the drawer.
 
 ## State
 
@@ -35,7 +35,7 @@ Set all of these to test without touching the live desktop setup:
 
 ## Release
 
-Set `version` in `Cargo.toml`, run `cargo update --workspace`, write the release notes in `docs/releases/X.Y.Z.md` (plain words, what a user notices), commit as `chore(release): X.Y.Z`, then push a `vX.Y.Z` tag. `release.yml` calls bar-anchor's shared release workflow, which builds and publishes it with the plates in each archive. CI and the release build gtk4-layer-shell with bar-anchor's `gtk4-layer-shell` action.
+Set `version` in `Cargo.toml`, run `cargo update --workspace`, write the release notes in `docs/releases/X.Y.Z.md` (plain words, what a user notices), commit as `chore(release): X.Y.Z` and push, then run `lamproom-release` (`~/Sites/bar-anchor/tools/release.sh`), which reads `release.toml`, tests locally, builds Linux `x86_64` in Ubuntu 24.04 Docker, publishes the GitHub release, updates `lamproom-pkgbuilds`, and installs locally. There is no GitHub Actions CI.
 
 ## The installed copy
 

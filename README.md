@@ -15,7 +15,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lamproom/daypress/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/daypress/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/daypress/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/daypress?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.3)-ebcb8b" alt="Early, version 0.3">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
@@ -92,7 +91,7 @@ install -Dm644 plates/* -t ~/.local/share/daypress/plates/
 daypress doctor
 ```
 
-Prebuilt Linux binaries for x86_64 and aarch64, with the plates, are on the [releases page](https://github.com/Lamproom/daypress/releases).
+Prebuilt Linux binaries for x86_64, with the plates, are on the [releases page](https://github.com/Lamproom/daypress/releases). On aarch64 Linux, build from source.
 
 ---
 
