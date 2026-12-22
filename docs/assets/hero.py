@@ -769,7 +769,7 @@ CLEAR = 17.8
 STILL = 9.0  # reduced motion: Today with the yew on the desk
 
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills. The arrow in the bar slides out the quiet "
+    "A dark desktop under a floating Gantry bar of frosted pills. The arrow in the bar slides out the quiet "
     "lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info "
     "Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. "
     "Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a "
@@ -781,12 +781,13 @@ ALT = (
 
 hero = kit.Hero(T, STILL, ALT, changes={
     # `daypress bar` prints "<leaf> pin" in the pinned class while pinned.
+    "custom/tannoy": [(0.0, "stopped")],
     "custom/daypress": [(CLICK_PIN + LAG, "pin"), (UNPIN_AT, "armed")],
     "group/desk-drawer": [(HOVER, "open"), (CLICK_CAL, "closed")],
 })
 # The camera: the lamps, the drawer above them and the plate's branch, a
 # faithful crop of the 1920x1080 desk; then up to the card.
-VIEW = kit.View(612, DESK_H - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
+VIEW = kit.View(720, DESK_H - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
 CARD = kit.View(16, 52, 1200)
 hero.view(VIEW)
 hero.view(CARD, RISE)

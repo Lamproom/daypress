@@ -5,12 +5,12 @@
 name = "Daypress"
 repo = "https://github.com/Lamproom/daypress"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/daypress"
 # "Daypress for <purpose>" in the README's list of the suite.
 purpose = "the daily botanical wallpaper"
 # The "In the bar" cell of the suite table.
-lamp = "The leaf: dim while active, amber while pinned or low stock, red on error"
+lamp = "The leaf in the quiet drawer: dim while active, promoted in amber while pinned or low stock, red on error"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [
@@ -21,7 +21,7 @@ retired = [
 # macOS; a port moves a platform here from `planned`.
 platforms = ["linux"]
 planned = ["windows", "macos"]
-# Configured inside waybar/hyprland/switchyard packages directly.
+# Configured inside gantry/hyprland/switchyard packages directly.
 stow = ""
 # Its package in Lamproom/pkgbuilds.
 package = "lamproom-daypress-bin"
