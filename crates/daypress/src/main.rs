@@ -44,7 +44,7 @@ Usage:
                                   Assign a plate to today (or MM-DD) every year
   daypress unpick [MM-DD]         Clear today's (or that day's) pick and swap
   daypress bias <cat> <0|1|2>     Set representation weight (conifer|fern|fungi|cactus|berry|leaf)
-  daypress theme <name>           Set theme (nord, nord0, gruvbox, catppuccin, warm-paper, raw, #rrggbb, default)
+  daypress theme <name>           Set theme (nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, #rrggbb, default)
   daypress card <on|off>          Toggle the left-side Species Info Card on desktop renders
   daypress render <id> --out <png> [--theme <name>] [--width W] [--height H] [--no-card] [--no-matte]
   daypress trace <raster> --out <svg> [--max-k 12] [--k N] [--no-demat] [--turdsize N]

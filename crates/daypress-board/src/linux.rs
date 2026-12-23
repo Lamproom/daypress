@@ -82,11 +82,15 @@ pub fn load_config() -> Config {
 
 /// What the drawer shows comes from these.
 fn watched_files() -> Vec<PathBuf> {
-    vec![
+    let mut files = vec![
         paths::state_file(),
         paths::resolve_plates_dir(&load_config()).join("almanac.toml"),
         paths::config_file(),
-    ]
+    ];
+    if let Some(theme_json) = bar_anchor::palette::theme_json_path() {
+        files.push(theme_json);
+    }
+    files
 }
 
 /// Whether `out` was written since `t`: the screenshot was saved.

@@ -8,7 +8,11 @@ pub enum ThemePreset {
     Nord0,
     Gruvbox,
     Catppuccin,
+    TokyoNight,
+    RosePine,
+    Kanagawa,
     WarmPaper,
+    Latte,
     Raw,
     Custom([u8; 3]),
 }
@@ -19,8 +23,12 @@ impl ThemePreset {
             "nord" | "polar-night" | "dark" => Ok(Self::Nord),
             "nord0" | "nord-0" => Ok(Self::Nord0),
             "gruvbox" | "gruv" => Ok(Self::Gruvbox),
-            "catppuccin" | "mocha" => Ok(Self::Catppuccin),
+            "catppuccin" | "catppuccin-mocha" | "mocha" => Ok(Self::Catppuccin),
+            "tokyo-night" | "tokyonight" | "tokyo" => Ok(Self::TokyoNight),
+            "rose-pine" | "rosepine" | "rose" => Ok(Self::RosePine),
+            "kanagawa" | "wave" => Ok(Self::Kanagawa),
             "warm-paper" | "paper" | "light" => Ok(Self::WarmPaper),
+            "latte" | "catppuccin-latte" => Ok(Self::Latte),
             "raw" => Ok(Self::Raw),
             "custom" => {
                 let hex = custom_bg.unwrap_or("#1d222b");
@@ -28,7 +36,7 @@ impl ThemePreset {
             }
             other if other.starts_with('#') => Ok(Self::Custom(parse_hex(other)?)),
             other => bail!(
-                "unknown theme `{other}` (use nord, nord0, gruvbox, catppuccin, warm-paper, raw, or #rrggbb)"
+                "unknown theme `{other}` (use nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, or #rrggbb)"
             ),
         }
     }
@@ -39,7 +47,11 @@ impl ThemePreset {
             Self::Nord0 => "nord0".into(),
             Self::Gruvbox => "gruvbox".into(),
             Self::Catppuccin => "catppuccin".into(),
+            Self::TokyoNight => "tokyo-night".into(),
+            Self::RosePine => "rose-pine".into(),
+            Self::Kanagawa => "kanagawa".into(),
             Self::WarmPaper => "warm-paper".into(),
+            Self::Latte => "latte".into(),
             Self::Raw => "raw".into(),
             Self::Custom(rgb) => format_hex(*rgb),
         }
@@ -51,7 +63,11 @@ impl ThemePreset {
             Self::Nord0 => "#2e3440".into(),
             Self::Gruvbox => "#282828".into(),
             Self::Catppuccin => "#1e1e2e".into(),
+            Self::TokyoNight => "#1a1b26".into(),
+            Self::RosePine => "#191724".into(),
+            Self::Kanagawa => "#1f1f28".into(),
             Self::WarmPaper => "#f4ede1".into(),
+            Self::Latte => "#eff1f5".into(),
             Self::Raw => plate_bg_hex.to_string(),
             Self::Custom(rgb) => format_hex(*rgb),
         }
@@ -59,7 +75,7 @@ impl ThemePreset {
 
     pub fn is_light(&self) -> bool {
         match self {
-            Self::WarmPaper => true,
+            Self::WarmPaper | Self::Latte => true,
             Self::Raw => false,
             Self::Custom(rgb) => hex_to_oklab(&format_hex(*rgb))[0] > 0.72,
             _ => false,
@@ -162,6 +178,9 @@ pub fn grade_hex(raw_hex: &str, preset: &ThemePreset, embrace: f64) -> String {
     let shadow_target = match preset {
         ThemePreset::Gruvbox => hex_to_oklab("#3c3836"),
         ThemePreset::Catppuccin => hex_to_oklab("#313244"),
+        ThemePreset::TokyoNight => hex_to_oklab("#24283b"),
+        ThemePreset::RosePine => hex_to_oklab("#232033"),
+        ThemePreset::Kanagawa => hex_to_oklab("#2a2a37"),
         _ => hex_to_oklab("#2e3440"),
     };
     let snow_l = hex_to_oklab("#d8dee9")[0];
@@ -237,5 +256,24 @@ mod tests {
         let scarlet = grade_hex("#d63326", &ThemePreset::Nord, 0.90);
         let [_, a, b] = hex_to_oklab(&scarlet);
         assert!(a.hypot(b) <= 0.11, "high chroma should roll off smoothly into Nord");
+    }
+
+    #[test]
+    fn supports_all_eight_suite_presets() {
+        for (raw, expected_name, expected_bg, light) in [
+            ("tokyo-night", "tokyo-night", "#1a1b26", false),
+            ("rose-pine", "rose-pine", "#191724", false),
+            ("kanagawa", "kanagawa", "#1f1f28", false),
+            ("latte", "latte", "#eff1f5", true),
+            ("catppuccin-latte", "latte", "#eff1f5", true),
+        ] {
+            let preset = ThemePreset::parse(raw, None).unwrap();
+            assert_eq!(preset.name(), expected_name);
+            assert_eq!(preset.bg_hex("#000000"), expected_bg);
+            assert_eq!(preset.is_light(), light);
+            let dark = grade_hex("#4a2910", &preset, 0.90);
+            let mid = grade_hex("#6d3f20", &preset, 0.90);
+            assert!(hex_to_oklab(&dark)[0] < hex_to_oklab(&mid)[0], "{raw} shadow ramp inverted");
+        }
     }
 }

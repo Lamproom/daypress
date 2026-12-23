@@ -30,14 +30,6 @@ const DRAWER_GAP: f64 = 8.0;
 const PAGE: usize = 16;
 /// Previews kept; enough for the whole catalog in one theme.
 const TEXTURES_KEPT: usize = 128;
-const THEMES: [(&str, &str); 6] = [
-    ("nord", "Nord"),
-    ("nord0", "Nord 0"),
-    ("gruvbox", "Gruvbox"),
-    ("catppuccin", "Mocha"),
-    ("warm-paper", "Paper"),
-    ("raw", "Raw"),
-];
 
 pub enum Msg {
     OtherDrawerOpened,
@@ -607,27 +599,6 @@ impl Board {
             actions.append(b);
         }
         self.content.append(&actions);
-
-        // Theme bar
-        self.content.append(&label("THEME PRESET", &["section"]));
-        let trow = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        trow.set_homogeneous(true);
-        for (slug, lbl) in THEMES {
-            let b = gtk::Button::with_label(lbl);
-            b.add_css_class("pill");
-            b.set_focus_on_click(false);
-            if theme_name == slug {
-                b.add_css_class("active");
-            }
-            let w = Rc::downgrade(self);
-            b.connect_clicked(move |_| {
-                if let Some(d) = w.upgrade() {
-                    d.send_cli(["theme", slug]);
-                }
-            });
-            trow.append(&b);
-        }
-        self.content.append(&trow);
     }
 
     fn render_calendar(

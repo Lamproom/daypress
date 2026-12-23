@@ -243,10 +243,15 @@ pub fn compose_svg(raw_plate_svg: &str, plate: &Plate, opts: &RenderOptions<'_>)
     let canvas = Canvas::for_output(opts.width, opts.height);
     let (cw, ch) = (canvas.w, canvas.h);
     let is_light = opts.theme.is_light();
+    let suite_pal = bar_anchor::palette::ThemeId::parse(&opts.theme.name())
+        .map(bar_anchor::palette::Palette::for_theme);
 
     let matte_layer = if opts.show_matte {
-        let border_col = if is_light { "#c4a381" } else { "#4c566a" };
-        let tick_col = if is_light { "#c95d3e" } else { "#88c0d0" };
+        let (border_col, tick_col) = match &suite_pal {
+            Some(p) => (bar_anchor::palette::hex(p.border), bar_anchor::palette::hex(p.accent)),
+            None if is_light => ("#c4a381".to_string(), "#c95d3e".to_string()),
+            None => ("#4c566a".to_string(), "#88c0d0".to_string()),
+        };
         format!(
             r##"  <defs>
     <radialGradient id="daypressVignette" cx="68%" cy="48%" r="76%">
@@ -281,16 +286,40 @@ pub fn compose_svg(raw_plate_svg: &str, plate: &Plate, opts: &RenderOptions<'_>)
             note_lbl,
             body_col,
             foot_col,
-        ) = if is_light {
-            (
-                "#f4ede1", "#c4a381", "#c95d3e", "#2e241f", "#7d5a44", "#7d5a44", "#c95d3e",
-                "#2e241f", "#7d5a44",
-            )
-        } else {
-            (
-                "#2e3440", "#4c566a", "#88c0d0", "#eceff4", "#a3be8c", "#88c0d0", "#ebcb8b",
-                "#d8dee9", "#81a1c1",
-            )
+        ) = match &suite_pal {
+            Some(p) => (
+                bar_anchor::palette::hex(p.panel),
+                bar_anchor::palette::hex(p.border),
+                bar_anchor::palette::hex(p.accent),
+                bar_anchor::palette::hex(p.bright),
+                bar_anchor::palette::hex(p.go),
+                bar_anchor::palette::hex(p.accent),
+                bar_anchor::palette::hex(p.caution),
+                bar_anchor::palette::hex(p.fg),
+                bar_anchor::palette::hex(p.dim),
+            ),
+            None if is_light => (
+                "#f4ede1".into(),
+                "#c4a381".into(),
+                "#c95d3e".into(),
+                "#2e241f".into(),
+                "#7d5a44".into(),
+                "#7d5a44".into(),
+                "#c95d3e".into(),
+                "#2e241f".into(),
+                "#7d5a44".into(),
+            ),
+            None => (
+                "#2e3440".into(),
+                "#4c566a".into(),
+                "#88c0d0".into(),
+                "#eceff4".into(),
+                "#a3be8c".into(),
+                "#88c0d0".into(),
+                "#ebcb8b".into(),
+                "#d8dee9".into(),
+                "#81a1c1".into(),
+            ),
         };
         let (id1, id2) = wrap_two_lines(&plate.id_key, 38);
         let (n1, n2) = wrap_two_lines(&plate.note, 42);
@@ -565,5 +594,19 @@ mod tests {
         assert_eq!((a.chars().count(), b.as_str()), (38, ""));
         let (_, b) = wrap_two_lines(&format!("{} {}", "a".repeat(30), "\u{e9}".repeat(60)), 38);
         assert!(b.ends_with("...") && b.chars().count() == 41);
+    }
+
+    #[test]
+    fn card_and_matte_follow_suite_palette() {
+        let gruv = RenderOptions { theme: &ThemePreset::Gruvbox, ..opts(800, 450, true) };
+        let gruv_svg = compose_svg(RAW, &plate(), &gruv).unwrap();
+        assert!(gruv_svg.contains("#22201f"), "expected gruvbox panel fill");
+        assert!(gruv_svg.contains("#8ab0a2"), "expected gruvbox accent");
+        assert!(!gruv_svg.contains("#2e3440"), "must not fall back to nord card bg");
+
+        let mocha = RenderOptions { theme: &ThemePreset::Catppuccin, ..opts(800, 450, true) };
+        let mocha_svg = compose_svg(RAW, &plate(), &mocha).unwrap();
+        assert!(mocha_svg.contains("#181825"), "expected mocha panel fill");
+        assert!(mocha_svg.contains("#89dceb"), "expected mocha accent");
     }
 }
