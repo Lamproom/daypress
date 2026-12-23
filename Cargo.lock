@@ -55,8 +55,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.6.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.6.0#bc6a892498866320604626abd8005c12c2897ca2"
+version = "0.7.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.0#f4dcbc8ac2dc80006021b03ac6bf21bf4552cc73"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -67,6 +67,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "toml",
 ]
 
 [[package]]
@@ -217,7 +218,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "daypress"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -229,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "daypress-board"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -244,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "daypress-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bar-anchor",

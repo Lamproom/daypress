@@ -202,3 +202,30 @@
 .cat-leaf {
     color: @ba_violet;
 }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .flag-note,
+window.drawer.scale-comfort .species-meta,
+window.drawer.scale-comfort .panel button.pill,
+window.drawer.scale-comfort .month-short,
+window.drawer.scale-comfort .day-num,
+window.drawer.scale-comfort .small { font-size: 12.5px; }
+window.drawer.scale-comfort .species-latin { font-size: 18.5px; }
+window.drawer.scale-comfort .species-common { font-size: 14px; }
+window.drawer.scale-comfort .key-tag,
+window.drawer.scale-comfort .month-count,
+window.drawer.scale-comfort .cal-head,
+window.drawer.scale-comfort .panel button.bias-seg { font-size: 11.5px; }
+
+window.drawer.scale-large .flag-note,
+window.drawer.scale-large .species-meta,
+window.drawer.scale-large .panel button.pill,
+window.drawer.scale-large .month-short,
+window.drawer.scale-large .day-num,
+window.drawer.scale-large .small { font-size: 13.5px; }
+window.drawer.scale-large .species-latin { font-size: 20px; }
+window.drawer.scale-large .species-common { font-size: 15px; }
+window.drawer.scale-large .key-tag,
+window.drawer.scale-large .month-count,
+window.drawer.scale-large .cal-head,
+window.drawer.scale-large .panel button.bias-seg { font-size: 12.5px; }
