@@ -182,7 +182,9 @@ command = "daypress stock-check"
 Optional settings live in `~/.config/daypress/config.toml`:
 
 ```toml
-theme = "nord"
+theme = "nord"          # nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine,
+                        # kanagawa, warm-paper, latte, raw, custom or a "#rrggbb"
+# custom_bg = "#1d222b" # the ground for theme = "custom"
 nord_embrace = 0.90
 show_card = true
 show_matte = true
@@ -191,7 +193,15 @@ height = 1440
 min_stock_days = 7
 cycle = "almanac" # or "annual"
 apply_cmd = "awww img {path} --transition-type fade --transition-duration 2"
+# plates_dir = "~/plates"  # default: ~/.local/share/daypress/plates, then the
+                           # package's /usr/share/daypress/plates
+
+[bar]
+namespace = "waybar"    # the bar's layer-shell namespace, to find its edge
+drawer_width = 404      # the drawer's width in pixels
 ```
+
+`DAYPRESS_PLATES_DIR` in the environment wins over `plates_dir`.
 
 `apply_cmd` runs through `sh` and is stopped after 60 seconds. Every command that changes the desktop waits for the one before it, and a plate is only recorded as shown once `apply_cmd` succeeds.
 
