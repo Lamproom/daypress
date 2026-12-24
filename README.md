@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. The arrow in the bar slides out the quiet lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the drawer and the desktop alike, and Pin brings the leaf out into the bar, amber with the word pin. The drawer closes and the view rises to the plate's card on the desktop.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/daypress/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>Daily vector botanical wallpapers and a Waybar drawer for Wayland.</b>
 </p>
