@@ -249,3 +249,57 @@ fn bad_input_is_an_error_not_a_panic_or_a_shrug() {
     drop(piped.stdout.take());
     assert!(piped.wait().unwrap().success(), "a closed reader ends the listing quietly");
 }
+
+#[test]
+fn theme_and_card_short_circuit_when_up_to_date() {
+    let mut d = Desk::new();
+    let log = d.root.join("apply.log");
+    d.apply = format!("echo x >> '{}'", log.display());
+    let calls = || std::fs::read_to_string(&log).map(|s| s.lines().count()).unwrap_or(0);
+
+    d.ok(&["apply", "--date", "2026-12-02"]);
+    assert_eq!(calls(), 1);
+    let png = d.root.join("cache/current.png");
+    let png_mtime = std::fs::metadata(&png).unwrap().modified().unwrap();
+
+    // Setting an override that already matches the rendered output updates state without re-running apply_cmd.
+    d.ok(&["theme", "nord"]);
+    assert_eq!(d.state()["theme_override"], "nord");
+    assert_eq!(calls(), 1);
+    assert_eq!(std::fs::metadata(&png).unwrap().modified().unwrap(), png_mtime);
+
+    // Repeating the same theme is a full no-op (does not rewrite state.json either).
+    let state_mtime =
+        std::fs::metadata(d.root.join("state/state.json")).unwrap().modified().unwrap();
+    d.ok(&["theme", "nord"]);
+    assert_eq!(calls(), 1);
+    assert_eq!(std::fs::metadata(&png).unwrap().modified().unwrap(), png_mtime);
+    assert_eq!(
+        std::fs::metadata(d.root.join("state/state.json")).unwrap().modified().unwrap(),
+        state_mtime
+    );
+
+    // Changing theme renders and applies once; repeating it is a no-op.
+    d.ok(&["theme", "gruvbox"]);
+    assert_eq!(calls(), 2);
+    d.ok(&["theme", "gruvbox"]);
+    assert_eq!(calls(), 2);
+
+    // Same for card on/off.
+    d.ok(&["card", "off"]);
+    assert_eq!(calls(), 3);
+    d.ok(&["card", "off"]);
+    assert_eq!(calls(), 3);
+
+    // Ad-hoc `apply --theme` updates the stamp, so `theme gruvbox` detects the mismatch and re-applies.
+    d.ok(&["apply", "--date", "2026-12-02", "--theme", "latte"]);
+    assert_eq!(calls(), 4);
+    d.ok(&["theme", "gruvbox"]);
+    assert_eq!(calls(), 5);
+
+    // Deleting current.png forces a re-render even when overrides match.
+    std::fs::remove_file(&png).unwrap();
+    d.ok(&["card", "off"]);
+    assert_eq!(calls(), 6);
+    assert!(png.is_file());
+}

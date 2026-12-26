@@ -104,6 +104,16 @@ pub fn last_render_png() -> PathBuf {
     cache_dir().join("current.png")
 }
 
+/// Input signature recorded alongside `current.png` after a successful apply.
+pub fn last_render_stamp() -> PathBuf {
+    cache_dir().join("current.stamp")
+}
+
+/// Cached font file paths for the three generic families used by the species card.
+pub fn font_cache_file() -> PathBuf {
+    cache_dir().join("fonts.json")
+}
+
 /// Where `apply --dry-run` renders.
 pub fn dry_run_png() -> PathBuf {
     cache_dir().join("dry-run.png")

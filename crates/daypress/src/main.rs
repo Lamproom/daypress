@@ -1,13 +1,14 @@
 //! `daypress`: daily botanical wallpaper runner, tracer, renderer, and Waybar module.
 
 mod args;
+mod bar_watch;
 
 use anyhow::{Context, Result, anyhow, bail};
 use args::Args;
 use chrono::{Datelike, Local, NaiveDate};
 use daypress_core::almanac::{Almanac, Category, is_mm_dd, month_theme};
 use daypress_core::config::Config;
-use daypress_core::fsutil::{FileLock, write_atomic};
+use daypress_core::fsutil::{FileLock, write_atomic, write_atomic_nosync};
 use daypress_core::lamp::{Lamp, Loaded};
 use daypress_core::oklch::ThemePreset;
 use daypress_core::paths;
@@ -20,7 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How long the apply command may take before it is stopped.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -217,25 +218,84 @@ fn apply_plate(
     Ok(())
 }
 
+fn date_label_for(plate: &daypress_core::almanac::Plate, date: NaiveDate) -> String {
+    format!(
+        "{} {:02} - NO. {:03}",
+        date.format("%b").to_string().to_uppercase(),
+        date.day(),
+        plate.number
+    )
+}
+
+fn file_sig(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let (secs, nanos) = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+            format!("{secs}:{nanos}:{}", m.len())
+        }
+        Err(_) => "missing".into(),
+    }
+}
+
+fn render_stamp(
+    desk: &Desk,
+    plate: &daypress_core::almanac::Plate,
+    date_label: &str,
+    theme: &ThemePreset,
+    show_card: bool,
+) -> String {
+    format!(
+        "v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}x{}\n{}\n{}\n",
+        plate.id,
+        date_label,
+        theme.name(),
+        show_card,
+        desk.cfg.show_matte,
+        desk.cfg.nord_embrace.to_bits(),
+        desk.cfg.width,
+        desk.cfg.height,
+        file_sig(&desk.almanac.dir.join("almanac.toml")),
+        file_sig(&desk.almanac.svg_path(&plate.id)),
+    )
+}
+
+fn is_current_render_fresh(
+    desk: &Desk,
+    plate: &daypress_core::almanac::Plate,
+    date: NaiveDate,
+    theme: &ThemePreset,
+    show_card: bool,
+) -> bool {
+    if desk.state.last_error.is_some() || !paths::last_render_png().is_file() {
+        return false;
+    }
+    let Ok(saved) = std::fs::read_to_string(paths::last_render_stamp()) else {
+        return false;
+    };
+    let date_label = date_label_for(plate, date);
+    saved == render_stamp(desk, plate, &date_label, theme, show_card)
+}
+
 fn put_on_desktop(desk: &Desk, plate_id: &str, opts: &ApplyOpts<'_>) -> Result<PathBuf> {
     let Desk { cfg, almanac, state, .. } = desk;
     let plate = almanac.get(plate_id).ok_or_else(|| anyhow!("unknown plate `{plate_id}`"))?;
     let raw_svg = almanac.read_svg(&plate.id)?;
     let theme = active_theme(cfg, state, opts.theme)?;
     let show_card = opts.show_card.unwrap_or_else(|| active_show_card(cfg, state, false));
-    let date_label = format!(
-        "{} {:02} - NO. {:03}",
-        opts.date.format("%b").to_string().to_uppercase(),
-        opts.date.day(),
-        plate.number
-    );
+    let date_label = date_label_for(plate, opts.date);
     let r_opts =
         options_from_config(cfg, &theme, cfg.width, cfg.height, show_card, Some(&date_label));
     let out = if opts.dry_run { paths::dry_run_png() } else { paths::last_render_png() };
-    render::render_to_file(&raw_svg, plate, &r_opts, &out)?;
+    render::render_to_cache_file(&raw_svg, plate, &r_opts, &out)?;
     if !opts.dry_run {
         let env = std::env::var("DAYPRESS_APPLY_CMD").ok().filter(|c| !c.trim().is_empty());
         run_apply_command(env.as_deref().unwrap_or(&cfg.apply_cmd), &out, APPLY_TIMEOUT)?;
+        let stamp = render_stamp(desk, plate, &date_label, &theme, show_card);
+        let _ = write_atomic_nosync(&paths::last_render_stamp(), stamp.as_bytes());
     }
     Ok(out)
 }
@@ -302,37 +362,116 @@ fn run(argv: &[String]) -> Result<i32> {
     }
 }
 
-fn file_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+fn write_bar_line(out: &mut impl Write, line: &str) -> Result<bool> {
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
+fn bar_watch_targets(plates_dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![paths::state_file(), paths::config_file()];
+    if !plates_dir.as_os_str().is_empty() {
+        files.push(plates_dir.join("almanac.toml"));
+    }
+    files
+}
+
+#[cfg(target_os = "linux")]
 fn cmd_bar(args: Args) -> Result<i32> {
     args.finish()?;
     let mut out = std::io::stdout().lock();
     let mut last_line = String::new();
-    let mut last_seen = None;
+    let mut last_today = today();
     let mut plates_dir = PathBuf::new();
+    let mut watched_targets = bar_watch_targets(&plates_dir);
+    let mut watcher = bar_watch::InotifyWatcher::new(&watched_targets);
+    let mut dirty = true;
 
     loop {
-        let today = today();
-        let seen = (
-            file_mtime(&paths::state_file()),
-            file_mtime(&paths::config_file()),
-            file_mtime(&plates_dir.join("almanac.toml")),
-            today,
-        );
-        if last_seen != Some(seen) {
+        if watcher.is_none() {
+            return cmd_bar_poll_loop(&mut out, &mut last_line, &mut plates_dir);
+        }
+        if dirty {
+            let now_today = today();
             let loaded = Loaded::read();
             if plates_dir != loaded.plates_dir {
+                plates_dir.clone_from(&loaded.plates_dir);
+                watched_targets = bar_watch_targets(&plates_dir);
+                watcher = bar_watch::InotifyWatcher::new(&watched_targets);
+                // Re-read once after installing the new almanac.toml watch so
+                // changes during watch setup cannot be missed.
+                continue;
+            }
+            last_today = now_today;
+            dirty = false;
+            let line = loaded.lamp(now_today).with_pango_tooltip().to_json_line();
+            if line != last_line {
+                if !write_bar_line(&mut out, &line)? {
+                    return Ok(0);
+                }
+                last_line = line;
+            }
+        }
+        let Some(w) = &watcher else {
+            return cmd_bar_poll_loop(&mut out, &mut last_line, &mut plates_dir);
+        };
+        match w.wait(bar_watch::ms_until_next_local_midnight()) {
+            bar_watch::WaitEvent::StdoutClosed => return Ok(0),
+            bar_watch::WaitEvent::Timeout => {
+                if today() != last_today {
+                    dirty = true;
+                }
+            }
+            bar_watch::WaitEvent::Changed { rewatch } => {
+                if rewatch {
+                    watcher = bar_watch::InotifyWatcher::new(&watched_targets);
+                }
+                dirty = true;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cmd_bar(args: Args) -> Result<i32> {
+    args.finish()?;
+    let mut out = std::io::stdout().lock();
+    let mut last_line = String::new();
+    let mut plates_dir = PathBuf::new();
+    cmd_bar_poll_loop(&mut out, &mut last_line, &mut plates_dir)
+}
+
+fn cmd_bar_poll_loop(
+    out: &mut impl Write,
+    last_line: &mut String,
+    plates_dir: &mut PathBuf,
+) -> Result<i32> {
+    let mut last_seen = None;
+    loop {
+        let now_today = today();
+        let targets = bar_watch_targets(plates_dir);
+        let seen = (
+            targets
+                .iter()
+                .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+                .collect::<Vec<_>>(),
+            now_today,
+        );
+        if last_seen.as_ref() != Some(&seen) {
+            let loaded = Loaded::read();
+            if *plates_dir != loaded.plates_dir {
                 plates_dir.clone_from(&loaded.plates_dir);
             } else {
                 last_seen = Some(seen);
             }
-            let line = loaded.lamp(today).with_pango_tooltip().to_json_line();
-            if line != last_line {
-                writeln!(out, "{line}")?;
-                out.flush()?;
-                last_line = line;
+            let line = loaded.lamp(now_today).with_pango_tooltip().to_json_line();
+            if line != *last_line {
+                if !write_bar_line(out, &line)? {
+                    return Ok(0);
+                }
+                *last_line = line;
             }
         }
         std::thread::sleep(Duration::from_millis(350));
@@ -599,6 +738,44 @@ fn cmd_bias(mut args: Args) -> Result<i32> {
     Ok(0)
 }
 
+fn apply_look_override(
+    desk: &Desk,
+    theme: &ThemePreset,
+    show_card: bool,
+    same_override: bool,
+    already_msg: &str,
+    set_msg: &str,
+    change: impl FnOnce(&mut State),
+) -> Result<()> {
+    let current = desk.state.current_plate.as_deref().and_then(|id| desk.almanac.get(id));
+    let up_to_date = match current {
+        Some(plate) => {
+            let date = desk
+                .state
+                .current_date
+                .as_deref()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or_else(today);
+            is_current_render_fresh(desk, plate, date, theme, show_card)
+        }
+        None => desk.state.last_error.is_none(),
+    };
+    if same_override && up_to_date {
+        out!("{already_msg}");
+        return Ok(());
+    }
+    if up_to_date {
+        update(|st| {
+            change(st);
+            Ok(())
+        })?;
+        out!("{set_msg}");
+        return Ok(());
+    }
+    let shown = theme.name();
+    redraw_current(desk, Some(&shown), Some(show_card), change)
+}
+
 fn cmd_theme(mut args: Args) -> Result<i32> {
     let raw = args.positional().ok_or_else(|| anyhow!("usage: daypress theme <name|default>"))?;
     args.finish()?;
@@ -608,7 +785,18 @@ fn cmd_theme(mut args: Args) -> Result<i32> {
         name => Some(ThemePreset::parse(name, desk.cfg.custom_bg.as_deref())?.name()),
     };
     let shown = chosen.clone().unwrap_or_else(|| desk.cfg.theme.clone());
-    redraw_current(&desk, Some(&shown), None, |st| st.theme_override = chosen)?;
+    let theme = ThemePreset::parse(&shown, desk.cfg.custom_bg.as_deref())?;
+    let show_card = active_show_card(&desk.cfg, &desk.state, false);
+    let same = desk.state.theme_override == chosen;
+    apply_look_override(
+        &desk,
+        &theme,
+        show_card,
+        same,
+        &format!("theme already {shown}"),
+        &format!("theme set to {shown}"),
+        |st| st.theme_override = chosen,
+    )?;
     Ok(0)
 }
 
@@ -620,7 +808,18 @@ fn cmd_card(mut args: Args) -> Result<i32> {
     };
     args.finish()?;
     let desk = Desk::take_turn()?;
-    redraw_current(&desk, None, Some(show), |st| st.show_card_override = Some(show))?;
+    let theme = active_theme(&desk.cfg, &desk.state, None)?;
+    let same = desk.state.show_card_override == Some(show);
+    let label = if show { "on" } else { "off" };
+    apply_look_override(
+        &desk,
+        &theme,
+        show,
+        same,
+        &format!("card already {label}"),
+        &format!("card set to {label}"),
+        |st| st.show_card_override = Some(show),
+    )?;
     Ok(0)
 }
 

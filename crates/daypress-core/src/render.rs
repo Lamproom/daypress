@@ -2,14 +2,21 @@
 //! left-side Species Info Card) and `resvg` rasterization to PNG or RGBA pixels.
 
 use anyhow::{Context, Result, anyhow, bail};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 use resvg::{tiny_skia, usvg};
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::almanac::Plate;
 use crate::config::Config;
-use crate::fsutil::write_atomic;
+use crate::fsutil::{write_atomic, write_atomic_nosync};
 use crate::oklch::{ThemePreset, grade_hex, parse_hex};
+use crate::paths;
 
 /// The longest side and the most pixels a render may have.
 const MAX_SIDE: u32 = 16_384;
@@ -38,39 +45,222 @@ const MONO: [&str; 6] = [
     "Courier New",
 ];
 
+const CARD_EXPLICIT_FAMILIES: [&str; 5] =
+    ["PragmataPro Liga", "Liberation Mono", "Liberation Serif", "Georgia", "Liberation Sans"];
+
+const FONT_CACHE_VERSION: u32 = 2;
+const FONT_DIR_MAX_DEPTH: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FontCache {
+    version: u32,
+    dirs: Vec<(PathBuf, u64, u32)>,
+    sans: Option<String>,
+    serif: Option<String>,
+    mono: Option<String>,
+    paths: Vec<PathBuf>,
+}
+
+fn dir_mtime_key(path: &Path) -> Option<(u64, u32)> {
+    let m = std::fs::metadata(path).ok()?.modified().ok()?;
+    let d = m.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Some((d.as_secs(), d.subsec_nanos()))
+}
+
+fn walk_font_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u32)>) {
+    let Some((secs, nanos)) = dir_mtime_key(dir) else {
+        return;
+    };
+    out.push((dir.to_path_buf(), secs, nanos));
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            walk_font_dirs(&entry.path(), depth - 1, out);
+        }
+    }
+}
+
+fn collect_font_dir_mtimes(roots: &[PathBuf]) -> Vec<(PathBuf, u64, u32)> {
+    let mut out = Vec::new();
+    for root in roots {
+        if root.is_dir() {
+            walk_font_dirs(root, FONT_DIR_MAX_DEPTH, &mut out);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn system_font_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/Library/Fonts"),
+            paths::home_dir().join("Library/Fonts"),
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut dirs = Vec::new();
+        if let Some(win) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(win).join("Fonts"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+        }
+        dirs
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        vec![
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+            paths::data_home().join("fonts"),
+            paths::home_dir().join(".fonts"),
+        ]
+    }
+}
+
+fn has_family(db: &usvg::fontdb::Database, name: &str) -> bool {
+    db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+}
+
 /// Point the CSS generic families at fonts this system has, so text never
 /// renders blank for want of one particular family.
-fn choose_generic_families(db: &mut usvg::fontdb::Database) {
-    let have = |name: &str| {
-        db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
-    };
+fn choose_generic_families(
+    db: &mut usvg::fontdb::Database,
+) -> (Option<String>, Option<String>, Option<String>) {
     let any = |mono: bool| {
         db.faces()
             .filter(|f| !mono || f.monospaced)
             .find_map(|f| f.families.first().map(|(n, _)| n.clone()))
     };
-    let pick = |names: &[&str]| names.iter().find(|n| have(n)).map(|n| n.to_string());
+    let pick = |names: &[&str]| names.iter().find(|n| has_family(db, n)).map(|n| n.to_string());
     let sans = pick(&SANS).or_else(|| any(false));
     let serif = pick(&SERIF).or_else(|| sans.clone());
     let mono = pick(&MONO).or_else(|| any(true)).or_else(|| sans.clone());
-    if let Some(f) = sans {
-        db.set_sans_serif_family(f);
+    if let Some(f) = &sans {
+        db.set_sans_serif_family(f.clone());
     }
-    if let Some(f) = serif {
-        db.set_serif_family(f);
+    if let Some(f) = &serif {
+        db.set_serif_family(f.clone());
     }
-    if let Some(f) = mono {
-        db.set_monospace_family(f);
+    if let Some(f) = &mono {
+        db.set_monospace_family(f.clone());
     }
+    (sans, serif, mono)
+}
+
+fn face_source_path(source: &usvg::fontdb::Source) -> Option<&Path> {
+    match source {
+        usvg::fontdb::Source::File(p) | usvg::fontdb::Source::SharedFile(p, _) => Some(p.as_path()),
+        usvg::fontdb::Source::Binary(_) => None,
+    }
+}
+
+fn collect_family_paths(
+    db: &usvg::fontdb::Database,
+    sans: Option<&str>,
+    serif: Option<&str>,
+    mono: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut wanted: Vec<&str> = [sans, serif, mono].into_iter().flatten().collect();
+    wanted.extend_from_slice(&CARD_EXPLICIT_FAMILIES);
+    let mut paths = Vec::new();
+    for face in db.faces() {
+        let matches =
+            face.families.iter().any(|(n, _)| wanted.iter().any(|w| n.eq_ignore_ascii_case(w)));
+        if matches && let Some(p) = face_source_path(&face.source) {
+            paths.push(p.to_path_buf());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn load_fontdb_from_cache(cache: &FontCache) -> Option<usvg::fontdb::Database> {
+    if cache.paths.is_empty() {
+        return None;
+    }
+    let mut db = usvg::fontdb::Database::new();
+    for path in &cache.paths {
+        db.load_font_file(path).ok()?;
+    }
+    if db.is_empty() {
+        return None;
+    }
+    for fam in [&cache.sans, &cache.serif, &cache.mono].into_iter().flatten() {
+        if !has_family(&db, fam) {
+            return None;
+        }
+    }
+    if let Some(f) = &cache.sans {
+        db.set_sans_serif_family(f.clone());
+    }
+    if let Some(f) = &cache.serif {
+        db.set_serif_family(f.clone());
+    }
+    if let Some(f) = &cache.mono {
+        db.set_monospace_family(f.clone());
+    }
+    Some(db)
+}
+
+fn load_fontdb_with_cache(
+    cache_path: &Path,
+    font_dirs: &[PathBuf],
+    scan_system: impl FnOnce(&mut usvg::fontdb::Database),
+) -> (usvg::fontdb::Database, bool) {
+    let dirs = collect_font_dir_mtimes(font_dirs);
+    if !dirs.is_empty()
+        && let Ok(raw) = std::fs::read_to_string(cache_path)
+        && let Ok(cache) = serde_json::from_str::<FontCache>(&raw)
+        && cache.version == FONT_CACHE_VERSION
+        && cache.dirs == dirs
+        && let Some(db) = load_fontdb_from_cache(&cache)
+    {
+        return (db, true);
+    }
+
+    let mut db = usvg::fontdb::Database::new();
+    scan_system(&mut db);
+    let (sans, serif, mono) = choose_generic_families(&mut db);
+    if !dirs.is_empty() {
+        let paths = collect_family_paths(&db, sans.as_deref(), serif.as_deref(), mono.as_deref());
+        if !paths.is_empty() {
+            let cache = FontCache { version: FONT_CACHE_VERSION, dirs, sans, serif, mono, paths };
+            if let Ok(raw) = serde_json::to_vec(&cache) {
+                let _ = write_atomic_nosync(cache_path, &raw);
+            }
+        }
+    }
+    (db, false)
+}
+
+fn empty_fontdb() -> Arc<usvg::fontdb::Database> {
+    static EMPTY_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    EMPTY_DB.get_or_init(|| Arc::new(usvg::fontdb::Database::new())).clone()
 }
 
 fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONT_DB
         .get_or_init(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            choose_generic_families(&mut db);
+            let (db, _) = load_fontdb_with_cache(
+                &paths::font_cache_file(),
+                &system_font_dirs(),
+                usvg::fontdb::Database::load_system_fonts,
+            );
             Arc::new(db)
         })
         .clone()
@@ -141,21 +331,21 @@ fn wrap_two_lines(text: &str, max_chars: usize) -> (String, String) {
 }
 
 /// A plate's drawing, lifted out of its own root `<svg>`.
-struct Art {
+struct ArtRef<'a> {
     min_x: f64,
     min_y: f64,
     w: f64,
     h: f64,
     /// Namespaces and presentation attributes the root carried.
     attrs: String,
-    inner: String,
+    inner: &'a str,
 }
 
 fn parse_length(raw: &str) -> Option<f64> {
     raw.trim().trim_end_matches("px").parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0)
 }
 
-fn parse_art(svg: &str) -> Result<Art> {
+fn parse_art(svg: &str) -> Result<ArtRef<'_>> {
     let popts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let doc = usvg::roxmltree::Document::parse_with_options(svg, popts).context("parsing SVG")?;
     let root = doc.root_element();
@@ -186,20 +376,66 @@ fn parse_art(svg: &str) -> Result<Art> {
     let mut attrs = String::new();
     for ns in root.namespaces() {
         if let Some(name) = ns.name().filter(|n| *n != "xml") {
-            attrs.push_str(&format!(" xmlns:{name}=\"{}\"", xml_escape(ns.uri())));
+            let _ = write!(attrs, " xmlns:{name}=\"{}\"", xml_escape(ns.uri()));
         }
     }
     let placing = ["viewBox", "width", "height", "x", "y", "preserveAspectRatio", "version"];
     for a in root.attributes() {
         if a.namespace().is_none() && !placing.contains(&a.name()) {
-            attrs.push_str(&format!(" {}=\"{}\"", a.name(), xml_escape(a.value())));
+            let _ = write!(attrs, " {}=\"{}\"", a.name(), xml_escape(a.value()));
         }
     }
     let inner = match (root.first_child(), root.last_child()) {
-        (Some(a), Some(b)) => svg[a.range().start..b.range().end].to_string(),
-        _ => String::new(),
+        (Some(a), Some(b)) => &svg[a.range().start..b.range().end],
+        _ => "",
     };
-    Ok(Art { min_x, min_y, w, h, attrs, inner })
+    Ok(ArtRef { min_x, min_y, w, h, attrs, inner })
+}
+
+fn is_extra_slot(name: &str) -> bool {
+    let Some(digits) = name.strip_prefix('c') else { return false };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return false;
+    }
+    digits.parse::<usize>().is_ok_and(|idx| idx < crate::trace::MAX_K)
+}
+
+fn substitute_css_vars_into(
+    out: &mut String,
+    raw: &str,
+    vars: &HashMap<&str, String>,
+    bg_hex: &str,
+) {
+    const PREFIX: &str = "var(--";
+    let mut rest = raw;
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + PREFIX.len()..];
+        if let Some(end) = after_prefix.find(')') {
+            let name = &after_prefix[..end];
+            if name == "bg" {
+                out.push_str(bg_hex);
+                rest = &after_prefix[end + 1..];
+                continue;
+            }
+            if let Some(val) = vars.get(name) {
+                out.push_str(val);
+                rest = &after_prefix[end + 1..];
+                continue;
+            }
+            if is_extra_slot(name) {
+                out.push_str(bg_hex);
+                rest = &after_prefix[end + 1..];
+                continue;
+            }
+        }
+        out.push_str(PREFIX);
+        rest = after_prefix;
+    }
+    out.push_str(rest);
 }
 
 /// The drawing surface, in the matte's units, with the output's aspect ratio.
@@ -229,30 +465,45 @@ impl Canvas {
 
 /// Apply OKLCH color variables and compose a unified self-contained SVG string.
 pub fn compose_svg(raw_plate_svg: &str, plate: &Plate, opts: &RenderOptions<'_>) -> Result<String> {
+    let art = parse_art(raw_plate_svg)?;
     let bg_hex = opts.theme.bg_hex(&plate.bg_hex);
-    let mut graded_svg = raw_plate_svg.replace("var(--bg)", &bg_hex);
+    let mut vars: HashMap<&str, String> = HashMap::with_capacity(plate.colors.len());
     for col in &plate.colors {
-        let graded = grade_hex(&col.hex, opts.theme, opts.embrace);
-        graded_svg = graded_svg.replace(&format!("var(--{})", col.slot), &graded);
-    }
-    for extra in 0..crate::trace::MAX_K {
-        graded_svg = graded_svg.replace(&format!("var(--c{extra})"), &bg_hex);
+        vars.entry(col.slot.as_str())
+            .or_insert_with(|| grade_hex(&col.hex, opts.theme, opts.embrace));
     }
 
-    let art = parse_art(&graded_svg)?;
     let canvas = Canvas::for_output(opts.width, opts.height);
     let (cw, ch) = (canvas.w, canvas.h);
     let is_light = opts.theme.is_light();
     let suite_pal = bar_anchor::palette::ThemeId::parse(&opts.theme.name())
         .map(bar_anchor::palette::Palette::for_theme);
 
-    let matte_layer = if opts.show_matte {
+    let ArtRef { min_x, min_y, w: vb_w, h: vb_h, attrs, inner } = art;
+    let fit = canvas.fit;
+    let mut out = String::with_capacity(raw_plate_svg.len() + 2048);
+    let _ = write!(
+        out,
+        r#"<svg width="{w}" height="{h}" viewBox="0 0 {cw} {ch}" xmlns="http://www.w3.org/2000/svg">
+  <rect width="{cw}" height="{ch}" fill="{bg_hex}"/>
+  <svg x="0" y="0" width="{cw}" height="{ch}" viewBox="{min_x} {min_y} {vb_w} {vb_h}" preserveAspectRatio="{fit}">
+<g"#,
+        w = opts.width,
+        h = opts.height,
+    );
+    substitute_css_vars_into(&mut out, &attrs, &vars, &bg_hex);
+    out.push_str(">\n");
+    substitute_css_vars_into(&mut out, inner, &vars, &bg_hex);
+    out.push_str("\n</g>\n  </svg>\n");
+
+    if opts.show_matte {
         let (border_col, tick_col) = match &suite_pal {
             Some(p) => (bar_anchor::palette::hex(p.border), bar_anchor::palette::hex(p.accent)),
             None if is_light => ("#c4a381".to_string(), "#c95d3e".to_string()),
             None => ("#4c566a".to_string(), "#88c0d0".to_string()),
         };
-        format!(
+        let _ = write!(
+            out,
             r##"  <defs>
     <radialGradient id="daypressVignette" cx="68%" cy="48%" r="76%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.035"/>
@@ -270,12 +521,10 @@ pub fn compose_svg(raw_plate_svg: &str, plate: &Plate, opts: &RenderOptions<'_>)
             r2 = cw - 34.0,
             b = ch - 14.0,
             b2 = ch - 34.0,
-        )
-    } else {
-        String::new()
-    };
+        );
+    }
 
-    let card_layer = if opts.show_card {
+    if opts.show_card {
         let (
             card_bg,
             card_stroke,
@@ -330,7 +579,8 @@ pub fn compose_svg(raw_plate_svg: &str, plate: &Plate, opts: &RenderOptions<'_>)
             opts.theme.name(),
             plate.number
         );
-        format!(
+        let _ = write!(
+            out,
             r##"  <g>
     <rect x="28" y="48" width="328" height="252" rx="8" fill="{card_bg}" fill-opacity="0.90" stroke="{card_stroke}" stroke-width="1.2"/>
     <text x="44" y="72" font-family="PragmataPro Liga, Liberation Mono, monospace" font-size="10.5" font-weight="700" letter-spacing="1.1" fill="{kicker_col}">{}</text>
@@ -356,26 +606,11 @@ pub fn compose_svg(raw_plate_svg: &str, plate: &Plate, opts: &RenderOptions<'_>)
             xml_escape(&n1),
             xml_escape(&n2),
             xml_escape(&foot),
-        )
-    } else {
-        String::new()
-    };
+        );
+    }
 
-    let Art { min_x, min_y, w: vb_w, h: vb_h, attrs, inner } = art;
-    let fit = canvas.fit;
-    Ok(format!(
-        r#"<svg width="{w}" height="{h}" viewBox="0 0 {cw} {ch}" xmlns="http://www.w3.org/2000/svg">
-  <rect width="{cw}" height="{ch}" fill="{bg_hex}"/>
-  <svg x="0" y="0" width="{cw}" height="{ch}" viewBox="{min_x} {min_y} {vb_w} {vb_h}" preserveAspectRatio="{fit}">
-<g{attrs}>
-{inner}
-</g>
-  </svg>
-{matte_layer}{card_layer}</svg>
-"#,
-        w = opts.width,
-        h = opts.height,
-    ))
+    out.push_str("</svg>\n");
+    Ok(out)
 }
 
 /// Rasterize a composed SVG to an opaque `width x height` pixmap over `bg_hex`.
@@ -384,9 +619,11 @@ fn rasterize_svg(
     bg_hex: &str,
     width: u32,
     height: u32,
+    need_fonts: bool,
 ) -> Result<tiny_skia::Pixmap> {
     check_size(width, height)?;
-    let mut opt = usvg::Options { fontdb: shared_fontdb(), ..usvg::Options::default() };
+    let fontdb = if need_fonts { shared_fontdb() } else { empty_fontdb() };
+    let mut opt = usvg::Options { fontdb, ..usvg::Options::default() };
     // A plate draws itself; it never reads other files.
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
 
@@ -412,8 +649,23 @@ fn render_pixmap(
     check_size(opts.width, opts.height)?;
     let svg = compose_svg(raw_plate_svg, plate, opts)
         .with_context(|| format!("reading the SVG of plate `{}`", plate.id))?;
-    rasterize_svg(&svg, &opts.theme.bg_hex(&plate.bg_hex), opts.width, opts.height)
+    rasterize_svg(&svg, &opts.theme.bg_hex(&plate.bg_hex), opts.width, opts.height, opts.show_card)
         .with_context(|| format!("rendering plate `{}`", plate.id))
+}
+
+fn encode_png_fast(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>> {
+    // Pixmaps are filled opaque over `bg_hex`, so RGB8 matches RGBA8 without alpha overhead.
+    let (pixels, _) = pixmap.data().as_chunks::<4>();
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for p in pixels {
+        rgb.extend_from_slice(&[p[0], p[1], p[2]]);
+    }
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(&rgb, pixmap.width(), pixmap.height(), ExtendedColorType::Rgb8)
+        .context("encoding PNG")?;
+    Ok(out)
 }
 
 pub fn render_to_png_bytes(
@@ -421,7 +673,7 @@ pub fn render_to_png_bytes(
     plate: &Plate,
     opts: &RenderOptions<'_>,
 ) -> Result<Vec<u8>> {
-    render_pixmap(raw_plate_svg, plate, opts)?.encode_png().context("encoding PNG")
+    encode_png_fast(&render_pixmap(raw_plate_svg, plate, opts)?)
 }
 
 /// Render a plate into opaque RGBA bytes (ready for GTK4 `MemoryTexture`).
@@ -440,6 +692,16 @@ pub fn render_to_file(
     out_path: &Path,
 ) -> Result<()> {
     write_atomic(out_path, &render_to_png_bytes(raw_plate_svg, plate, opts)?)
+}
+
+/// Write a rendered PNG atomically without `sync_all` for regenerable cache outputs.
+pub fn render_to_cache_file(
+    raw_plate_svg: &str,
+    plate: &Plate,
+    opts: &RenderOptions<'_>,
+    out_path: &Path,
+) -> Result<()> {
+    write_atomic_nosync(out_path, &render_to_png_bytes(raw_plate_svg, plate, opts)?)
 }
 
 /// Build `RenderOptions` using config + optional overrides cleanly.
@@ -608,5 +870,137 @@ mod tests {
         let mocha_svg = compose_svg(RAW, &plate(), &mocha).unwrap();
         assert!(mocha_svg.contains("#181825"), "expected mocha panel fill");
         assert!(mocha_svg.contains("#89dceb"), "expected mocha accent");
+    }
+
+    #[test]
+    fn fast_rgb8_png_decodes_with_exact_pixels() {
+        let o = opts(160, 90, false);
+        let bytes = render_to_png_bytes(RAW, &plate(), &o).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let img = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(img.color(), image::ColorType::Rgb8);
+        assert_eq!((img.width(), img.height()), (160, 90));
+        let rgb = img.to_rgb8();
+        let rgba = render_to_rgba(RAW, &plate(), &o).unwrap();
+        let (px, _) = rgba.as_chunks::<4>();
+        for (got, want) in rgb.as_raw().as_chunks::<3>().0.iter().zip(px.iter()) {
+            assert_eq!(got, &[want[0], want[1], want[2]]);
+        }
+    }
+
+    #[test]
+    fn single_pass_compose_matches_multipass_substitution() {
+        fn ref_subst(raw: &str, p: &Plate, o: &RenderOptions<'_>) -> String {
+            let bg = o.theme.bg_hex(&p.bg_hex);
+            let mut s = raw.replace("var(--bg)", &bg);
+            for col in &p.colors {
+                let graded = grade_hex(&col.hex, o.theme, o.embrace);
+                s = s.replace(&format!("var(--{})", col.slot), &graded);
+            }
+            for extra in 0..crate::trace::MAX_K {
+                s = s.replace(&format!("var(--c{extra})"), &bg);
+            }
+            s
+        }
+
+        let mut p = plate();
+        p.colors.push(PlateColor { slot: "c0".into(), hex: "#112233".into() });
+        p.colors.push(PlateColor { slot: "bg".into(), hex: "#445566".into() });
+        let tricky = r#"<svg viewBox="0 0 800 450" fill="var(--c0)" stroke="var(--bg)" xmlns="http://www.w3.org/2000/svg"><rect width="800" height="450" fill="var(--bg)"/><circle cx="10" cy="10" r="5" fill="var(--c0)" stroke="var(--c15)"/><path d="M0 0" data-x="var(--c00) var(--unknown) var(--foo var(--c0)) var(--bg"/></svg>"#;
+        let o = opts(800, 450, false);
+        let got = compose_svg(tricky, &p, &o).unwrap();
+        let ref_svg = ref_subst(tricky, &p, &o);
+        let expected = compose_svg(&ref_svg, &p, &o).unwrap();
+        assert_eq!(got, expected);
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plates");
+        let alm = crate::almanac::Almanac::load(&dir).unwrap();
+        for sp in alm.plates.iter().take(3) {
+            let raw = alm.read_svg(&sp.id).unwrap();
+            let got = compose_svg(&raw, sp, &o).unwrap();
+            let expected = compose_svg(&ref_subst(&raw, sp, &o), sp, &o).unwrap();
+            assert_eq!(got, expected, "parity mismatch for {}", sp.id);
+        }
+    }
+
+    #[test]
+    fn font_cache_hits_and_invalidates_on_dir_mtime_or_missing_file() {
+        let dir = crate::fsutil::TestDir::new("font-cache");
+        let font_dir = dir.0.join("fonts");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        let cache_path = dir.0.join("fonts.json");
+
+        let mut sys = usvg::fontdb::Database::new();
+        sys.load_system_fonts();
+        let (sans, serif, mono) = choose_generic_families(&mut sys);
+        let real_paths =
+            collect_family_paths(&sys, sans.as_deref(), serif.as_deref(), mono.as_deref());
+        let Some(sample_font) = real_paths.first() else {
+            return;
+        };
+        let copied = font_dir.join(sample_font.file_name().unwrap());
+        std::fs::copy(sample_font, &copied).unwrap();
+
+        let (db1, hit1) =
+            load_fontdb_with_cache(&cache_path, std::slice::from_ref(&font_dir), |db| {
+                db.load_fonts_dir(&font_dir);
+            });
+        assert!(!hit1);
+        assert!(!db1.is_empty());
+        assert!(cache_path.is_file());
+
+        // Same directory mtime: served from cache without calling scan_system.
+        let mut scanned = false;
+        let (db2, hit2) =
+            load_fontdb_with_cache(&cache_path, std::slice::from_ref(&font_dir), |_| {
+                scanned = true;
+            });
+        assert!(hit2);
+        assert!(!scanned);
+        assert_eq!(db2.faces().count(), db1.faces().count());
+
+        // Bumping the font directory mtime invalidates the cache.
+        let next_mtime = std::fs::metadata(&font_dir).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(2);
+        std::fs::File::open(&font_dir).unwrap().set_modified(next_mtime).unwrap();
+        let mut rescanned = false;
+        let (_db3, hit3) =
+            load_fontdb_with_cache(&cache_path, std::slice::from_ref(&font_dir), |db| {
+                rescanned = true;
+                db.load_fonts_dir(&font_dir);
+            });
+        assert!(!hit3);
+        assert!(rescanned);
+
+        // Removing a cached font file falls back cleanly even if cache JSON claims it existed.
+        let mut cache: FontCache =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(cache.version, FONT_CACHE_VERSION);
+        let old_dirs = cache.dirs.clone();
+        cache.paths.push(dir.0.join("deleted.ttf"));
+        cache.dirs = old_dirs;
+        std::fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        let mut fallback = false;
+        let (_db4, hit4) =
+            load_fontdb_with_cache(&cache_path, std::slice::from_ref(&font_dir), |db| {
+                fallback = true;
+                db.load_fonts_dir(&font_dir);
+            });
+        assert!(!hit4);
+        assert!(fallback);
+
+        // Older cache versions miss and rebuild cleanly.
+        let mut stale: FontCache =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        stale.version = 1;
+        std::fs::write(&cache_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let mut upgraded = false;
+        let (_db5, hit5) =
+            load_fontdb_with_cache(&cache_path, std::slice::from_ref(&font_dir), |db| {
+                upgraded = true;
+                db.load_fonts_dir(&font_dir);
+            });
+        assert!(!hit5);
+        assert!(upgraded);
     }
 }

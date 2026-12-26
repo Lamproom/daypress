@@ -7,6 +7,8 @@ mod icons;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod raster;
+#[cfg(target_os = "linux")]
 mod runner;
 
 fn main() -> std::process::ExitCode {

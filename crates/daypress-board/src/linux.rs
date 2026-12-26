@@ -82,15 +82,11 @@ pub fn load_config() -> Config {
 
 /// What the drawer shows comes from these.
 fn watched_files() -> Vec<PathBuf> {
-    let mut files = vec![
+    vec![
         paths::state_file(),
         paths::resolve_plates_dir(&load_config()).join("almanac.toml"),
         paths::config_file(),
-    ];
-    if let Some(theme_json) = bar_anchor::palette::theme_json_path() {
-        files.push(theme_json);
-    }
-    files
+    ]
 }
 
 /// Whether `out` was written since `t`: the screenshot was saved.
@@ -139,14 +135,21 @@ pub fn run() -> i32 {
             move || board.quit(&app)
         });
         if let Some((out, tab)) = shot {
+            let b = board.clone();
+            boot::run_loop(rx, (), move |msg| b.handle(msg));
             board.shoot(out.into(), tab, app.clone());
             return;
         }
 
         // An isolated run leaves the installed drawers alone.
         let drawers = (!paths::is_isolated())
-            .then(|| boot::join_drawers("daypress", &tx, || Msg::OtherDrawerOpened))
+            .then(|| {
+                boot::join_drawers_when("daypress", board.open_flag(), &tx, || {
+                    Msg::OtherDrawerOpened
+                })
+            })
             .flatten();
+        board.enable_idle_exit(app, std::time::Duration::from_secs(600));
         if let Some(server) = server {
             let tx = tx.clone();
             server.serve(move |c: ControlMsg| {

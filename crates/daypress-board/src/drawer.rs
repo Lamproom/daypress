@@ -2,6 +2,7 @@
 
 use crate::icons;
 use crate::linux::load_config;
+use crate::raster::{PreviewKey, RasterJob, RasterPool, ThemeSig};
 use crate::runner::Runner;
 use async_channel::Sender;
 use bar_anchor::Anchor;
@@ -11,10 +12,9 @@ use bar_anchor::widgets::{self, Again, Footer, Header, Notice, Status, Tabs, Ton
 use chrono::{Datelike, Local, NaiveDate};
 use daypress_core::almanac::{Almanac, Category, Plate, month_theme};
 use daypress_core::config::Config;
-use daypress_core::lamp::{LEAF, Loaded};
+use daypress_core::lamp::{LEAF, Loaded, LoadedCache};
 use daypress_core::oklch::ThemePreset;
 use daypress_core::paths;
-use daypress_core::render::{self, options_from_config};
 use daypress_core::state::{State, mm_dd_key};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -22,6 +22,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 const DRAWER_MAX_HEIGHT: f64 = 0.80;
@@ -41,6 +43,13 @@ pub enum Msg {
     Refresh,
     /// A `daypress` command finished, with what went wrong if it failed.
     CommandDone(Option<String>),
+    /// A background preview raster finished.
+    TextureReady {
+        key: PreviewKey,
+        width: u32,
+        height: u32,
+        rgba: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,17 +85,6 @@ impl CatFilter {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PreviewKey {
-    plate_id: String,
-    theme: String,
-    show_card: bool,
-    width: u32,
-    /// What else shapes the pixels: the config's look and the plate's files.
-    look: (u64, bool, Option<String>),
-    files: (Option<SystemTime>, Option<SystemTime>),
-}
-
 fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -95,6 +93,8 @@ pub struct Board {
     /// The window, its placement, the open motion and the click outside.
     drawer: Rc<Drawer>,
     runner: Runner,
+    raster: RasterPool,
+    loaded_cache: RefCell<LoadedCache>,
     cfg: RefCell<Config>,
     tab: Cell<Tab>,
     tabs: Tabs<Tab>,
@@ -107,7 +107,9 @@ pub struct Board {
     page: Cell<usize>,
     /// The plate the first `f` named, which a second `f` flags.
     flag_again: RefCell<Again>,
+    active_look: RefCell<Option<ThemeSig>>,
     textures: RefCell<HashMap<PreviewKey, gdk::MemoryTexture>>,
+    picture_slots: RefCell<HashMap<PreviewKey, Vec<glib::WeakRef<gtk::Picture>>>>,
     shooting: Cell<bool>,
 }
 
@@ -207,7 +209,9 @@ impl Board {
         let today = Local::now().date_naive();
         let d = Rc::new(Self {
             drawer,
+            raster: RasterPool::new(tx.clone()),
             runner: Runner::new(tx),
+            loaded_cache: RefCell::new(LoadedCache::new()),
             cfg: RefCell::new(cfg),
             tab: Cell::new(Tab::Today),
             tabs,
@@ -219,11 +223,24 @@ impl Board {
             filter: Cell::new(CatFilter::All),
             page: Cell::new(0),
             flag_again: RefCell::new(Again::default()),
+            active_look: RefCell::new(None),
             textures: RefCell::new(HashMap::new()),
+            picture_slots: RefCell::new(HashMap::new()),
             shooting: Cell::new(false),
         });
         d.connect();
         d
+    }
+
+    pub fn open_flag(&self) -> Arc<AtomicBool> {
+        self.drawer.open_flag()
+    }
+
+    pub fn enable_idle_exit(self: &Rc<Self>, app: &gtk::Application, timeout: Duration) {
+        let w = Rc::downgrade(self);
+        self.drawer.enable_idle_exit(app, timeout, move || {
+            w.upgrade().is_some_and(|b| !b.runner.busy() && !b.raster.busy())
+        });
     }
 
     fn connect(self: &Rc<Self>) {
@@ -291,32 +308,38 @@ impl Board {
     /// Flagging swaps the wallpaper and takes the plate out of rotation, so the
     /// key asks for itself twice.
     fn flag_by_key(self: &Rc<Self>) {
-        let loaded = Loaded::read();
         let today = Local::now().date_naive();
-        let Some(plate) = loaded
-            .almanac
-            .as_ref()
-            .and_then(|a| resolve_active_plate(a, &loaded.state, &loaded.cfg, today))
-        else {
+        let target = {
+            let mut cache = self.loaded_cache.borrow_mut();
+            let loaded = cache.read();
+            loaded
+                .almanac
+                .as_ref()
+                .and_then(|a| resolve_active_plate(a, &loaded.state, &loaded.cfg, today))
+                .map(|p| (p.id.clone(), p.latin.clone(), loaded.state.is_flagged(&p.id)))
+        };
+        let Some((id, latin, is_flagged)) = target else {
             return;
         };
-        if loaded.state.is_flagged(&plate.id) {
-            self.show_notice(&format!("{} is already flagged", plate.latin), Tone::Info);
+        if is_flagged {
+            self.show_notice(&format!("{latin} is already flagged"), Tone::Info);
             return;
         }
-        let confirmed = self.flag_again.borrow_mut().press(&plate.id, Instant::now());
+        let confirmed = self.flag_again.borrow_mut().press(&id, Instant::now());
         if confirmed {
             self.notice.end_flash();
-            self.send_cli(["ban", &plate.id, "--reason", "flagged via board"]);
+            self.send_cli(["ban", &id, "--reason", "flagged via board"]);
         } else {
-            self.show_notice(&format!("Press f again to flag {}", plate.latin), Tone::Info);
+            self.show_notice(&format!("Press f again to flag {latin}"), Tone::Info);
         }
     }
 
     fn toggle_card(self: &Rc<Self>) {
-        let cfg = self.cfg.borrow().clone();
-        let st = State::load(&paths::state_file()).unwrap_or_default();
-        let cur = st.show_card_override.unwrap_or(cfg.show_card);
+        let cur = {
+            let mut cache = self.loaded_cache.borrow_mut();
+            let loaded = cache.read();
+            loaded.state.show_card_override.unwrap_or(loaded.cfg.show_card)
+        };
         self.send_cli(["card", if cur { "off" } else { "on" }]);
     }
 
@@ -342,11 +365,14 @@ impl Board {
                 }
                 self.refresh();
             }
+            Msg::TextureReady { key, width, height, rgba } => {
+                self.on_texture_ready(key, width, height, rgba);
+            }
         }
     }
 
     fn refresh(self: &Rc<Self>) {
-        let cfg = load_config();
+        let cfg = self.loaded_cache.borrow_mut().read().cfg.clone();
         if cfg.theme_sync.font != self.cfg.borrow().theme_sync.font {
             bar_anchor::look::set_font(cfg.theme_sync.font.as_deref());
         }
@@ -384,47 +410,84 @@ impl Board {
         }
     }
 
-    fn preview_texture(
+    fn on_texture_ready(&self, key: PreviewKey, width: u32, height: u32, rgba: Option<Vec<u8>>) {
+        let slots = self.picture_slots.borrow_mut().remove(&key).unwrap_or_default();
+        let Some(rgba) = rgba else {
+            return;
+        };
+        let is_active = self
+            .active_look
+            .borrow()
+            .as_ref()
+            .is_some_and(|(t, l)| *t == key.theme && *l == key.look);
+        if !is_active {
+            return;
+        }
+        let bytes = glib::Bytes::from_owned(rgba);
+        let tex = gdk::MemoryTexture::new(
+            width as i32,
+            height as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            (width * 4) as usize,
+        );
+        {
+            let mut textures = self.textures.borrow_mut();
+            if textures.len() >= TEXTURES_KEPT {
+                textures.clear();
+            }
+            textures.insert(key, tex.clone());
+        }
+        for weak in slots {
+            if let Some(pic) = weak.upgrade() {
+                pic.set_paintable(Some(&tex));
+            }
+        }
+    }
+
+    fn preview_picture(
         &self,
         almanac: &Almanac,
         plate: &Plate,
         theme_name: &str,
         cfg: &Config,
         show_card: bool,
-        w: u32,
-    ) -> Option<gdk::MemoryTexture> {
+        (w, req_w, req_h): (u32, i32, i32),
+    ) -> gtk::Picture {
+        let h = ((w as f64) * 9.0 / 16.0).round().max(1.0) as u32;
+        let svg_path = almanac.svg_path(&plate.id);
         let key = PreviewKey {
             plate_id: plate.id.clone(),
             theme: theme_name.to_string(),
             show_card,
             width: w,
             look: (cfg.nord_embrace.to_bits(), cfg.show_matte, cfg.custom_bg.clone()),
-            files: (mtime(&almanac.svg_path(&plate.id)), mtime(&almanac.dir.join("almanac.toml"))),
+            files: (mtime(&svg_path), mtime(&almanac.dir.join("almanac.toml"))),
         };
+        let pic = gtk::Picture::new();
+        pic.set_can_shrink(true);
+        pic.set_content_fit(gtk::ContentFit::Contain);
+        pic.set_size_request(req_w, req_h);
         if let Some(tex) = self.textures.borrow().get(&key) {
-            return Some(tex.clone());
+            pic.set_paintable(Some(tex));
+            return pic;
         }
-        let h = ((w as f64) * 9.0 / 16.0).round().max(1.0) as u32;
-        let raw_svg = almanac.read_svg(&plate.id).ok()?;
+        self.picture_slots.borrow_mut().entry(key.clone()).or_default().push(pic.downgrade());
         let theme =
             ThemePreset::parse(theme_name, cfg.custom_bg.as_deref()).unwrap_or(ThemePreset::Nord);
-        let label = format!("DAYPRESS - NO. {:03}", plate.number);
-        let opts = options_from_config(cfg, &theme, w, h, show_card, Some(&label));
-        let rgba = render::render_to_rgba(&raw_svg, plate, &opts).ok()?;
-        let bytes = glib::Bytes::from_owned(rgba);
-        let tex = gdk::MemoryTexture::new(
-            w as i32,
-            h as i32,
-            gdk::MemoryFormat::R8g8b8a8,
-            &bytes,
-            (w * 4) as usize,
-        );
-        let mut textures = self.textures.borrow_mut();
-        if textures.len() >= TEXTURES_KEPT {
-            textures.clear();
-        }
-        textures.insert(key, tex.clone());
-        Some(tex)
+        self.raster.request(RasterJob {
+            key,
+            svg_path,
+            plate: plate.clone(),
+            theme,
+            embrace: cfg.nord_embrace,
+            show_matte: cfg.show_matte,
+            show_card,
+            width: w,
+            height: h,
+            date_label: format!("DAYPRESS - NO. {:03}", plate.number),
+        });
+        pic
     }
 
     fn update_header(&self, loaded: &Loaded, today: NaiveDate) {
@@ -454,15 +517,31 @@ impl Board {
     }
 
     pub fn render(self: &Rc<Self>) {
-        let loaded = Loaded::read();
+        self.picture_slots.borrow_mut().clear();
+        self.raster.cancel_queued();
+
+        let mut cache = self.loaded_cache.borrow_mut();
+        let loaded = cache.read();
         let today = Local::now().date_naive();
 
-        self.update_header(&loaded, today);
+        self.update_header(loaded, today);
         let cur_tab = self.tab.get();
         self.tabs.select(cur_tab);
 
         widgets::clear(&self.content);
-        let Loaded { cfg, state, almanac, errors, .. } = &loaded;
+        let Loaded { cfg, state, almanac, errors, .. } = loaded;
+        let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
+        let sig = (
+            theme_name.to_string(),
+            (cfg.nord_embrace.to_bits(), cfg.show_matte, cfg.custom_bg.clone()),
+        );
+        {
+            let mut active = self.active_look.borrow_mut();
+            if active.as_ref() != Some(&sig) {
+                self.textures.borrow_mut().retain(|k, _| k.theme == sig.0 && k.look == sig.1);
+                *active = Some(sig);
+            }
+        }
         if let Some(e) = &state.last_error {
             self.content.append(&error_card("LAST APPLY FAILED", e));
         }
@@ -494,13 +573,14 @@ impl Board {
         // Preview frame
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         frame.add_css_class("preview-frame");
-        if let Some(tex) = self.preview_texture(alm, plate, theme_name, cfg, show_card, 384) {
-            let pic = gtk::Picture::for_paintable(&tex);
-            pic.set_can_shrink(true);
-            pic.set_content_fit(gtk::ContentFit::Contain);
-            pic.set_size_request(362, 204);
-            frame.append(&pic);
-        }
+        frame.append(&self.preview_picture(
+            alm,
+            plate,
+            theme_name,
+            cfg,
+            show_card,
+            (384, 362, 204),
+        ));
         self.content.append(&frame);
 
         // Specimen metadata card
@@ -743,16 +823,10 @@ impl Board {
         detail.add_css_class("card");
         if let Some(p) = resolved {
             let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
-            if let Some(tex) = self.preview_texture(alm, p, theme_name, cfg, false, 144) {
-                let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                frame.add_css_class("preview-frame");
-                let pic = gtk::Picture::for_paintable(&tex);
-                pic.set_can_shrink(true);
-                pic.set_content_fit(gtk::ContentFit::Contain);
-                pic.set_size_request(132, 74);
-                frame.append(&pic);
-                detail.append(&frame);
-            }
+            let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            frame.add_css_class("preview-frame");
+            frame.append(&self.preview_picture(alm, p, theme_name, cfg, false, (144, 132, 74)));
+            detail.append(&frame);
             let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
             info.set_hexpand(true);
             info.append(&label(
@@ -946,13 +1020,7 @@ impl Board {
             }
 
             let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            if let Some(tex) = self.preview_texture(alm, plate, theme_name, cfg, false, 160) {
-                let pic = gtk::Picture::for_paintable(&tex);
-                pic.set_can_shrink(true);
-                pic.set_content_fit(gtk::ContentFit::Contain);
-                pic.set_size_request(156, 88);
-                card.append(&pic);
-            }
+            card.append(&self.preview_picture(alm, plate, theme_name, cfg, false, (160, 156, 88)));
             let title = label(&plate.latin, &["species-common"]);
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
             title.set_max_width_chars(18);
@@ -996,7 +1064,7 @@ impl Board {
     }
 
     /// Headless screenshot capture (`GDK_BACKEND=broadway`) for docs & visual tests:
-    /// opens on `tab`, saves the panel to `out` and quits.
+    /// opens on `tab`, waits for preview rasters to land, saves the panel to `out` and quits.
     pub fn shoot(self: &Rc<Self>, out: PathBuf, tab: Tab, app: gtk::Application) {
         self.shooting.set(true);
         if tab == Tab::Calendar {
@@ -1005,11 +1073,28 @@ impl Board {
         }
         self.tab.set(tab);
         self.open(None);
-        self.drawer.shoot(out, Duration::from_millis(800), app);
+        let started = Instant::now();
+        let min_delay = Duration::from_millis(800);
+        let max_wait = Duration::from_secs(5);
+        let d = self.clone();
+        let out = std::cell::RefCell::new(Some((out, app)));
+        glib::timeout_add_local(Duration::from_millis(25), move || {
+            let ready = !d.raster.busy() && d.picture_slots.borrow().is_empty();
+            if !ready && started.elapsed() < max_wait {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some((out, app)) = out.borrow_mut().take() {
+                let remaining =
+                    min_delay.checked_sub(started.elapsed()).unwrap_or(Duration::from_millis(150));
+                d.drawer.shoot(out, remaining, app);
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     /// Gives the mouse binds back to the compositor and quits.
     pub fn quit(&self, app: &gtk::Application) {
+        self.raster.shutdown();
         self.drawer.quit(app);
     }
 }
