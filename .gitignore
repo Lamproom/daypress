@@ -2,3 +2,5 @@
 *.tmp
 .DS_Store
 plates/_scratch/
+/.yard-cargo
+/.yard-out
