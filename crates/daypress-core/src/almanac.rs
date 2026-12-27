@@ -413,11 +413,45 @@ mod tests {
     }
 
     #[test]
-    fn shipped_plates_load_and_cover_december() {
+    fn shipped_plates_load_and_cover_full_year() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plates");
         let alm = Almanac::load(&dir).unwrap();
-        for day in 1..=31 {
-            assert!(alm.for_slot(&format!("12-{day:02}")).is_some(), "12-{day:02} is empty");
+        assert_eq!(alm.plates.len(), 365);
+
+        let days_in_month = [31u32, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let mut seen_slots = HashSet::new();
+        for (idx, &days) in days_in_month.iter().enumerate() {
+            let month = idx as u32 + 1;
+            for day in 1..=days {
+                let slot = format!("{month:02}-{day:02}");
+                let plate = alm.for_slot(&slot).unwrap_or_else(|| panic!("{slot} is empty"));
+                assert!(
+                    plate.months.contains(&month),
+                    "plate `{}` at {slot} missing month {month}",
+                    plate.id
+                );
+                assert!(seen_slots.insert(slot.clone()), "duplicate slot {slot}");
+            }
+        }
+        assert_eq!(seen_slots.len(), 365);
+
+        let mut numbers: Vec<u32> = alm.plates.iter().map(|p| p.number).collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=365).collect::<Vec<u32>>());
+
+        let cats: HashSet<Category> = alm.plates.iter().map(|p| p.category).collect();
+        for cat in Category::ALL {
+            assert!(cats.contains(&cat), "missing category {cat:?}");
+        }
+
+        for p in &alm.plates {
+            for field in [&p.latin, &p.common, &p.family, &p.id_key, &p.note] {
+                assert!(
+                    !field.contains('\u{2014}') && !field.contains('\u{2013}'),
+                    "plate `{}` contains em/en dash: {field}",
+                    p.id
+                );
+            }
         }
     }
 
