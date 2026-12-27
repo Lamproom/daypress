@@ -14,7 +14,7 @@ use daypress_core::oklch::ThemePreset;
 use daypress_core::paths;
 use daypress_core::render::{self, options_from_config};
 use daypress_core::state::{State, mm_dd_key};
-use daypress_core::trace::{TraceOptions, trace_file};
+use daypress_core::trace::{TraceOptions, TracePreset, trace_file};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -48,8 +48,10 @@ Usage:
   daypress theme <name>           Set theme (nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, #rrggbb, default)
   daypress card <on|off>          Toggle the left-side Species Info Card on desktop renders
   daypress render <id> --out <png> [--theme <name>] [--width W] [--height H] [--no-card] [--no-matte]
-  daypress trace <raster> --out <svg> [--max-k 12] [--k N] [--no-demat] [--turdsize N]
-                                  [--json|--toml]   (--toml prints the almanac.toml colors)
+  daypress trace <raster> --out <svg> [--preset sharp|lacy|organic] [--max-k 12] [--k N]
+                                  [--alphamax F] [--opttolerance F] [--min-area N] [--min-de F]
+                                  [--turdsize N] [--no-demat] [--no-overlap] [--json|--toml]
+                                  (--toml prints the almanac.toml colors)
   daypress status                 Print active wallpaper and pool summary
   daypress list [--cat <cat>]     List cataloged plates
   daypress calendar [--month N]   Show themed calendar slots (1..12)
@@ -850,12 +852,30 @@ fn cmd_render(mut args: Args) -> Result<i32> {
 fn cmd_trace(mut args: Args) -> Result<i32> {
     let mut opts = TraceOptions::default();
     let out_svg = args.value("--out")?.map(PathBuf::from);
+    if let Some(raw_preset) = args.value("--preset")? {
+        opts.apply_preset(TracePreset::parse(&raw_preset)?);
+    }
     if let Some(k) = args.number("--max-k")? {
         opts.max_k = k;
     }
     opts.fixed_k = args.number("--k")?;
     opts.turdsize = args.number("--turdsize")?;
     opts.apply_demat = !args.flag("--no-demat");
+    if let Some(v) = args.float("--alphamax")? {
+        opts.alphamax = v;
+    }
+    if let Some(v) = args.float("--opttolerance")? {
+        opts.opttolerance = v;
+    }
+    if let Some(v) = args.number("--min-area")? {
+        opts.min_area = Some(v);
+    }
+    if let Some(v) = args.float("--min-de")? {
+        opts.min_de = v;
+    }
+    if args.flag("--no-overlap") {
+        opts.overlap = false;
+    }
     let json_out = args.flag("--json");
     let toml_out = args.flag("--toml");
     let src =

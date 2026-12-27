@@ -46,6 +46,19 @@ impl Args {
             .transpose()
     }
 
+    pub fn float(&mut self, name: &str) -> Result<Option<f64>> {
+        self.value(name)?
+            .map(|v| {
+                let n: f64 =
+                    v.parse().with_context(|| format!("{name} `{v}` is not a valid number"))?;
+                if !n.is_finite() {
+                    bail!("{name} `{v}` is not a finite number");
+                }
+                Ok(n)
+            })
+            .transpose()
+    }
+
     /// The next argument that isn't a flag. Read flags and values first.
     pub fn positional(&mut self) -> Option<String> {
         let i = self.rest.iter().position(|a| !a.starts_with("--"))?;
@@ -86,6 +99,9 @@ mod tests {
         assert!(args(&["--min", "9999"]).finish().is_err());
         assert!(args(&["--day"]).value("--day").is_err());
         assert!(args(&["--month", "x"]).number::<u32>("--month").is_err());
+        assert!(args(&["--alphamax", "x"]).float("--alphamax").is_err());
+        assert!(args(&["--alphamax", "NaN"]).float("--alphamax").is_err());
+        assert_eq!(args(&["--alphamax", "0.55"]).float("--alphamax").unwrap(), Some(0.55));
         let mut a = args(&["yew", "extra"]);
         a.positional();
         assert!(a.finish().is_err());

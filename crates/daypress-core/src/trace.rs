@@ -16,17 +16,113 @@ use crate::oklch::{format_hex, srgb_to_lin};
 /// The most colors a trace may use: labels and edge tables are sized by it.
 pub const MAX_K: usize = 16;
 
+/// Curve and detail presets for botanical tracing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TracePreset {
+    Sharp,
+    Lacy,
+    Organic,
+}
+
+impl TracePreset {
+    pub fn from_str_ci(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sharp" => Some(Self::Sharp),
+            "lacy" => Some(Self::Lacy),
+            "organic" => Some(Self::Organic),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        Self::from_str_ci(raw).ok_or_else(|| {
+            anyhow!("unknown trace preset `{raw}` (expected sharp, lacy, or organic)")
+        })
+    }
+
+    pub fn alphamax(self) -> f64 {
+        match self {
+            Self::Sharp => 0.55,
+            Self::Lacy => 0.70,
+            Self::Organic => 1.0,
+        }
+    }
+
+    pub fn opttolerance(self) -> f64 {
+        match self {
+            Self::Sharp => 0.15,
+            Self::Lacy => 0.18,
+            Self::Organic => 0.25,
+        }
+    }
+
+    pub fn default_min_area(self, n_px: usize) -> usize {
+        let hi = n_px > 1_500_000;
+        match self {
+            Self::Sharp => {
+                if hi {
+                    10
+                } else {
+                    4
+                }
+            }
+            Self::Lacy => {
+                if hi {
+                    8
+                } else {
+                    3
+                }
+            }
+            Self::Organic => {
+                if hi {
+                    16
+                } else {
+                    5
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TraceOptions {
     pub max_k: usize,
     pub fixed_k: Option<usize>,
     pub apply_demat: bool,
     pub turdsize: Option<usize>,
+    pub preset: Option<TracePreset>,
+    pub alphamax: f64,
+    pub opttolerance: f64,
+    pub min_area: Option<usize>,
+    pub min_de: f64,
+    pub overlap: bool,
 }
 
 impl Default for TraceOptions {
     fn default() -> Self {
-        Self { max_k: 12, fixed_k: None, apply_demat: true, turdsize: None }
+        Self {
+            max_k: 12,
+            fixed_k: None,
+            apply_demat: true,
+            turdsize: None,
+            preset: None,
+            alphamax: 0.85,
+            opttolerance: 0.22,
+            min_area: None,
+            min_de: 8.5,
+            overlap: true,
+        }
+    }
+}
+
+impl TraceOptions {
+    /// Apply a preset's curve and detail defaults before explicit overrides.
+    pub fn apply_preset(&mut self, preset: TracePreset) {
+        self.preset = Some(preset);
+        self.alphamax = preset.alphamax();
+        self.opttolerance = preset.opttolerance();
     }
 }
 
@@ -236,9 +332,11 @@ fn discover_palette(
     fg_mask: &[bool],
     w: usize,
     h: usize,
-    max_k: usize,
-    fixed_k: Option<usize>,
+    opts: &TraceOptions,
 ) -> (Vec<[f64; 3]>, Vec<bool>) {
+    let max_k = opts.max_k;
+    let fixed_k = opts.fixed_k;
+    let min_de_merge = opts.min_de;
     let mut eroded = erode_mask(fg_mask, w, h, 2);
     if eroded.iter().filter(|&&b| b).count() < 2000 {
         eroded = erode_mask(fg_mask, w, h, 1);
@@ -275,7 +373,6 @@ fn discover_palette(
         .collect();
 
     let target_max = fixed_k.unwrap_or(max_k).max(2);
-    let min_de_merge = 8.5;
     let first_idx =
         weights.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
     let mut centers = vec![bins.labs[first_idx]];
@@ -538,7 +635,339 @@ fn demat_edges(rgb: &[u8], labels: &mut [u8], w: usize, h: usize, k: usize) -> (
         }
     }
 
+    to_fg += demat_fg_fg(&srgb01, &lin01, labels, w, h, k);
+
     (to_bg, to_fg)
+}
+
+/// Remove false third-color anti-aliased bands along interior foreground-to-foreground seams.
+fn demat_fg_fg(
+    srgb01: &[[f64; 3]],
+    lin01: &[[f64; 3]],
+    labels: &mut [u8],
+    w: usize,
+    h: usize,
+    k: usize,
+) -> usize {
+    if k < 3 {
+        return 0;
+    }
+
+    let rad = if w < 2000 { 3isize } else { 4isize };
+    let mut reassigned = 0usize;
+
+    for _pass in 0..2 {
+        let mut fg_s = vec![[0.0; 3]; k];
+        let mut fg_l = vec![[0.0; 3]; k];
+        let mut fg_cnt = vec![0usize; k];
+        for (i, &lbl) in labels.iter().enumerate() {
+            let ci = lbl as usize;
+            if ci < k {
+                fg_cnt[ci] += 1;
+                for ch in 0..3 {
+                    fg_s[ci][ch] += srgb01[i][ch];
+                    fg_l[ci][ch] += lin01[i][ch];
+                }
+            }
+        }
+        for ci in 0..k {
+            if fg_cnt[ci] > 0 {
+                for ch in 0..3 {
+                    fg_s[ci][ch] /= fg_cnt[ci] as f64;
+                    fg_l[ci][ch] /= fg_cnt[ci] as f64;
+                }
+            }
+        }
+
+        let snap = labels.to_vec();
+        let mut changed = false;
+
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                let cur = snap[idx] as usize;
+                if cur >= k {
+                    continue;
+                }
+
+                // Only pixels touching another foreground color (4-connected) sit on an interior seam.
+                let touches_other_fg = (y > 0 && {
+                    let nl = snap[idx - w] as usize;
+                    nl < k && nl != cur
+                }) || (y + 1 < h && {
+                    let nl = snap[idx + w] as usize;
+                    nl < k && nl != cur
+                }) || (x > 0 && {
+                    let nl = snap[idx - 1] as usize;
+                    nl < k && nl != cur
+                }) || (x + 1 < w && {
+                    let nl = snap[idx + 1] as usize;
+                    nl < k && nl != cur
+                });
+                if !touches_other_fg {
+                    continue;
+                }
+
+                let mut nbr_cnts = [0usize; MAX_K];
+                let y0 = (y as isize - rad).max(0) as usize;
+                let y1 = (y as isize + rad).min(h as isize - 1) as usize;
+                let x0 = (x as isize - rad).max(0) as usize;
+                let x1 = (x as isize + rad).min(w as isize - 1) as usize;
+                for ny in y0..=y1 {
+                    let nrow = ny * w;
+                    for nx in x0..=x1 {
+                        let nl = snap[nrow + nx] as usize;
+                        if nl < k && nl != cur {
+                            nbr_cnts[nl] += 1;
+                        }
+                    }
+                }
+
+                let mut cands = [0usize; MAX_K];
+                let mut n_cands = 0usize;
+                for (ci, &cnt) in nbr_cnts.iter().enumerate().take(k) {
+                    if cnt >= 4 && fg_cnt[ci] > 0 {
+                        cands[n_cands] = ci;
+                        n_cands += 1;
+                    }
+                }
+                if n_cands < 2 {
+                    continue;
+                }
+
+                let ps = srgb01[idx];
+                let pl = lin01[idx];
+                let d_cur_s = dist3(ps, fg_s[cur]);
+                let d_cur_l = dist3(pl, fg_l[cur]);
+
+                let mut best_lbl = cur as u8;
+                let mut best_err = f64::INFINITY;
+                for ia in 0..n_cands {
+                    let a = cands[ia];
+                    for &b in &cands[(ia + 1)..n_cands] {
+                        let (t_s, err_s, hit_s) = match segment_projection(ps, fg_s[a], fg_s[b]) {
+                            Some((t, err)) => (
+                                t,
+                                err,
+                                err < 0.065 && t > 0.08 && t < 0.92 && err < d_cur_s * 0.78,
+                            ),
+                            None => (0.0, f64::INFINITY, false),
+                        };
+                        let (t_l, err_l, hit_l) = match segment_projection(pl, fg_l[a], fg_l[b]) {
+                            Some((t, err)) => (
+                                t,
+                                err,
+                                err < 0.065 && t > 0.08 && t < 0.92 && err < d_cur_l * 0.78,
+                            ),
+                            None => (0.0, f64::INFINITY, false),
+                        };
+                        if !hit_s && !hit_l {
+                            continue;
+                        }
+                        let use_l = hit_l && (!hit_s || err_l < err_s);
+                        let err_eff = if use_l { err_l } else { err_s };
+                        let t_eff = if use_l { t_l } else { t_s };
+                        if err_eff < best_err {
+                            best_err = err_eff;
+                            best_lbl = if t_eff < 0.5 { a as u8 } else { b as u8 };
+                        }
+                    }
+                }
+
+                if best_lbl != cur as u8 {
+                    labels[idx] = best_lbl;
+                    reassigned += 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    reassigned
+}
+
+/// Absorb tiny 4-connected label specks and enclosed interior background pinholes before tracing.
+fn absorb_speckles(labels: &mut [u8], w: usize, h: usize, k: usize, min_area: usize) {
+    if min_area <= 1 || w == 0 || h == 0 {
+        return;
+    }
+
+    let n_px = w * h;
+    let mut visited = vec![false; n_px];
+    let mut queue = Vec::new();
+    let mut comp = Vec::new();
+
+    for _pass in 0..2 {
+        let snap = labels.to_vec();
+        visited.fill(false);
+        let mut changed = false;
+
+        for start in 0..n_px {
+            if visited[start] {
+                continue;
+            }
+            let lbl = snap[start];
+            if lbl != 255 && (lbl as usize) >= k {
+                visited[start] = true;
+                continue;
+            }
+
+            visited[start] = true;
+            queue.clear();
+            comp.clear();
+            queue.push(start);
+            comp.push(start);
+
+            let mut touches_border = false;
+            let mut fg_nbrs = [0usize; MAX_K];
+            let mut bg_nbrs = 0usize;
+            let mut q_head = 0usize;
+
+            while q_head < queue.len() {
+                let idx = queue[q_head];
+                q_head += 1;
+                let y = idx / w;
+                let x = idx % w;
+                if y == 0 || y + 1 == h || x == 0 || x + 1 == w {
+                    touches_border = true;
+                }
+
+                let track_nbrs = comp.len() < min_area;
+                let mut visit_nbr = |nidx: usize| {
+                    let nl = snap[nidx];
+                    if nl == lbl {
+                        if !visited[nidx] {
+                            visited[nidx] = true;
+                            queue.push(nidx);
+                            if comp.len() < min_area {
+                                comp.push(nidx);
+                            }
+                        }
+                    } else if track_nbrs {
+                        if nl == 255 {
+                            bg_nbrs += 1;
+                        } else if (nl as usize) < k {
+                            fg_nbrs[nl as usize] += 1;
+                        }
+                    }
+                };
+
+                if y > 0 {
+                    visit_nbr(idx - w);
+                }
+                if y + 1 < h {
+                    visit_nbr(idx + w);
+                }
+                if x > 0 {
+                    visit_nbr(idx - 1);
+                }
+                if x + 1 < w {
+                    visit_nbr(idx + 1);
+                }
+            }
+
+            if comp.len() >= min_area {
+                continue;
+            }
+
+            let target = if lbl == 255 {
+                if touches_border {
+                    continue;
+                }
+                let mut best_fg = None;
+                let mut best_cnt = 0usize;
+                for (ci, &cnt) in fg_nbrs.iter().enumerate().take(k) {
+                    if cnt > best_cnt {
+                        best_cnt = cnt;
+                        best_fg = Some(ci as u8);
+                    }
+                }
+                match best_fg {
+                    Some(c) => c,
+                    None => continue,
+                }
+            } else {
+                let mut best_lbl = lbl;
+                let mut best_cnt = 0usize;
+                for (ci, &cnt) in fg_nbrs.iter().enumerate().take(k) {
+                    if cnt > best_cnt {
+                        best_cnt = cnt;
+                        best_lbl = ci as u8;
+                    }
+                }
+                if bg_nbrs > best_cnt {
+                    best_lbl = 255;
+                }
+                if best_lbl == lbl {
+                    continue;
+                }
+                best_lbl
+            };
+
+            for &idx in &comp {
+                labels[idx] = target;
+            }
+            changed = true;
+        }
+
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Expand a lower layer's mask strictly under higher interior layers, staying away from background.
+fn expand_layer_mask(
+    mask: &mut [bool],
+    labels: &[u8],
+    touches_bg: &[bool],
+    (w, h): (usize, usize),
+    ci: usize,
+    k: usize,
+    pad: usize,
+) {
+    if ci + 1 >= k || pad == 0 {
+        return;
+    }
+    let mut prev = vec![false; mask.len()];
+    for _ in 0..pad {
+        prev.copy_from_slice(mask);
+        let mut expanded = false;
+        for y in 0..h {
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                if prev[idx] || touches_bg[idx] {
+                    continue;
+                }
+                let lbl = labels[idx] as usize;
+                if lbl <= ci || lbl >= k {
+                    continue;
+                }
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                'nbr: for ny in y0..=y1 {
+                    let nrow = ny * w;
+                    for nx in x0..=x1 {
+                        if prev[nrow + nx] {
+                            mask[idx] = true;
+                            expanded = true;
+                            break 'nbr;
+                        }
+                    }
+                }
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
 }
 
 fn pack_pbm(mask: &[bool], w: usize, h: usize) -> Vec<u8> {
@@ -567,6 +996,7 @@ fn trace_mask_potrace(
     w: usize,
     h: usize,
     turd: usize,
+    alphamax: f64,
     opt: f64,
 ) -> Result<(String, Vec<String>, f64)> {
     use std::io::Write;
@@ -578,9 +1008,9 @@ fn trace_mask_potrace(
             "--turdsize",
             &turd.to_string(),
             "--alphamax",
-            "1.0",
+            &format!("{alphamax:.3}"),
             "--opttolerance",
-            &format!("{opt:.2}"),
+            &format!("{opt:.3}"),
             "-u",
             "1",
             "-o",
@@ -645,13 +1075,15 @@ fn trace_mask_potrace(
 
 fn build_svg(
     labels: &[u8],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     bg_hex: &str,
     colors: &[PlateColor],
     turd: usize,
     opt: f64,
+    opts: &TraceOptions,
 ) -> Result<(String, usize)> {
+    let alphamax = opts.alphamax;
+    let overlap = opts.overlap;
     // Defaults, so the plate also draws on its own in a browser or editor.
     let vars: String =
         colors.iter().map(|c| format!(" --{}: {};", c.slot, c.hex)).collect::<Vec<_>>().concat();
@@ -662,19 +1094,36 @@ fn build_svg(
         format!("  <style>:root {{ --bg: {bg_hex};{vars} }}</style>"),
         format!("  <rect width=\"{w}\" height=\"{h}\" fill=\"var(--bg)\"/>"),
     ];
+    let k = colors.len();
+    let touches_bg = if overlap {
+        let bg_mask: Vec<bool> = labels.iter().map(|&l| l == 255).collect();
+        dilate_mask(&bg_mask, w, h, 1)
+    } else {
+        Vec::new()
+    };
+    let pad = if w >= 2000 { 2 } else { 1 };
     let mut contours = 0usize;
-    for ci in 0..colors.len() {
-        let mask: Vec<bool> = labels.iter().map(|&l| l == ci as u8).collect();
+    for ci in 0..k {
+        let mut mask: Vec<bool> = labels.iter().map(|&l| l == ci as u8).collect();
         if !mask.iter().any(|&b| b) {
             continue;
         }
-        let (transform, paths, stroke_w) = trace_mask_potrace(&mask, w, h, turd, opt)?;
+        if overlap {
+            expand_layer_mask(&mut mask, labels, &touches_bg, (w, h), ci, k, pad);
+        }
+        let (transform, paths, stroke_w) = trace_mask_potrace(&mask, w, h, turd, alphamax, opt)?;
         if paths.is_empty() {
             continue;
         }
-        lines.push(format!(
-            "  <g transform=\"{transform}\" fill=\"var(--c{ci})\" stroke=\"var(--c{ci})\" stroke-width=\"{stroke_w:.2}\" stroke-linejoin=\"round\">"
-        ));
+        if overlap {
+            lines.push(format!(
+                "  <g transform=\"{transform}\" fill=\"var(--c{ci})\" stroke=\"none\">"
+            ));
+        } else {
+            lines.push(format!(
+                "  <g transform=\"{transform}\" fill=\"var(--c{ci})\" stroke=\"var(--c{ci})\" stroke-width=\"{stroke_w:.2}\" stroke-linejoin=\"round\">"
+            ));
+        }
         for d in &paths {
             contours += d.bytes().filter(|&b| b == b'M' || b == b'm').count();
             lines.push(format!("    <path d=\"{d}\"/>"));
@@ -696,6 +1145,15 @@ pub fn trace_rgb_image(img: &RgbImage, opts: &TraceOptions) -> Result<TraceResul
         if let Some(k) = k.filter(|k| !(2..=MAX_K).contains(k)) {
             bail!("{name} must be from 2 to {MAX_K} (got {k})");
         }
+    }
+    if !(0.0..=1.34).contains(&opts.alphamax) {
+        bail!("--alphamax must be from 0.0 to 1.34 (got {})", opts.alphamax);
+    }
+    if !(0.0..=2.0).contains(&opts.opttolerance) {
+        bail!("--opttolerance must be from 0.0 to 2.0 (got {})", opts.opttolerance);
+    }
+    if !(0.0..=40.0).contains(&opts.min_de) {
+        bail!("--min-de must be from 0.0 to 40.0 (got {})", opts.min_de);
     }
 
     let raw = img.as_raw();
@@ -719,7 +1177,7 @@ pub fn trace_rgb_image(img: &RgbImage, opts: &TraceOptions) -> Result<TraceResul
         return Err(anyhow!("no foreground artwork found against border background"));
     }
 
-    let (centers, flat_int) = discover_palette(raw, &lab, &fg_mask, w, h, opts.max_k, opts.fixed_k);
+    let (centers, flat_int) = discover_palette(raw, &lab, &fg_mask, w, h, opts);
     let k = centers.len();
 
     let mut full_lbl = vec![255u8; n_px];
@@ -801,6 +1259,18 @@ pub fn trace_rgb_image(img: &RgbImage, opts: &TraceOptions) -> Result<TraceResul
     let (to_bg, to_fg) =
         if opts.apply_demat { demat_edges(raw, &mut full_lbl, w, h, k) } else { (0, 0) };
 
+    let min_area = opts.min_area.unwrap_or_else(|| match opts.preset {
+        Some(p) => p.default_min_area(n_px),
+        None => {
+            if n_px > 1_500_000 {
+                12
+            } else {
+                4
+            }
+        }
+    });
+    absorb_speckles(&mut full_lbl, w, h, k, min_area);
+
     // Sort active foreground clusters descending by pixel count cleanly.
     let mut counts = vec![0usize; k];
     for &l in &full_lbl {
@@ -873,15 +1343,23 @@ pub fn trace_rgb_image(img: &RgbImage, opts: &TraceOptions) -> Result<TraceResul
         if fg_tot > 0 { ((de_sum / fg_tot as f64) * 100.0).round() / 100.0 } else { 0.0 };
 
     let base_turd = opts.turdsize.unwrap_or_else(|| {
-        if n_px <= 2_000_000 {
+        if min_area > 0 {
+            0
+        } else if n_px <= 2_000_000 {
             6
         } else {
             ((6.0 * n_px as f64) / (1000.0 * 562.0)).round().max(6.0) as usize
         }
     });
-    let (mut svg, mut contours) = build_svg(&full_lbl, w, h, &bg_hex, &colors, base_turd, 0.30)?;
-    if svg.len() > 143_360 {
-        (svg, contours) = build_svg(&full_lbl, w, h, &bg_hex, &colors, base_turd * 2, 0.45)?;
+    let svg_cap = if n_px > 2_000_000 { 225_280 } else { 143_360 };
+    let (mut svg, mut contours) =
+        build_svg(&full_lbl, (w, h), &bg_hex, &colors, base_turd, opts.opttolerance, opts)?;
+    if svg.len() > svg_cap {
+        let relaxed_opt = (opts.opttolerance + 0.12).min(0.60);
+        if relaxed_opt > opts.opttolerance {
+            (svg, contours) =
+                build_svg(&full_lbl, (w, h), &bg_hex, &colors, base_turd, relaxed_opt, opts)?;
+        }
     }
 
     Ok(TraceResult {
@@ -1023,5 +1501,177 @@ mod tests {
         }
         rgb.save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
         assert!(trace_file(&path, &TraceOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn fg_fg_dematting_removes_third_color_seam_between_two_foregrounds() {
+        let (w, h) = (60usize, 40usize);
+        let red = [220u8, 40, 40];
+        let green = [40u8, 200, 60];
+        let brown = [150u8, 95, 35];
+        // 45/55 sRGB blend of red and green: lies on the red-green segment, away from brown.
+        let seam = [121u8, 128, 51];
+
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut labels = vec![255u8; w * h];
+        for y in 4..36 {
+            for x in 4..56 {
+                let idx = y * w + x;
+                let (col, lbl) = if y < 14 && x < 24 {
+                    (brown, 2u8)
+                } else if x < 29 {
+                    (red, 0u8)
+                } else if x < 31 {
+                    (seam, 2u8)
+                } else {
+                    (green, 1u8)
+                };
+                rgb[idx * 3] = col[0];
+                rgb[idx * 3 + 1] = col[1];
+                rgb[idx * 3 + 2] = col[2];
+                labels[idx] = lbl;
+            }
+        }
+
+        let mut srgb01 = Vec::with_capacity(w * h);
+        let mut lin01 = Vec::with_capacity(w * h);
+        for i in 0..(w * h) {
+            let s = [
+                rgb[i * 3] as f64 / 255.0,
+                rgb[i * 3 + 1] as f64 / 255.0,
+                rgb[i * 3 + 2] as f64 / 255.0,
+            ];
+            lin01.push([srgb_to_lin(s[0]), srgb_to_lin(s[1]), srgb_to_lin(s[2])]);
+            srgb01.push(s);
+        }
+
+        let moved = demat_fg_fg(&srgb01, &lin01, &mut labels, w, h, 3);
+        assert!(moved >= 40, "expected seam band to be snapped, moved={moved}");
+        for y in 16..34 {
+            for x in 29..31 {
+                let l = labels[y * w + x];
+                assert!(l == 0 || l == 1, "seam pixel ({x},{y}) kept false third label {l}");
+            }
+        }
+        // Real brown swatch remains intact away from the seam.
+        assert_eq!(labels[8 * w + 10], 2);
+    }
+
+    #[test]
+    fn speckle_absorption_closes_interior_pinholes_and_keeps_outer_bg() {
+        let (w, h) = (24usize, 24usize);
+        let mut labels = vec![255u8; w * h];
+        for y in 4..20 {
+            for x in 4..20 {
+                labels[y * w + x] = 0;
+            }
+        }
+        // Enclosed 2x2 background pinhole inside label 0.
+        for y in 10..12 {
+            for x in 10..12 {
+                labels[y * w + x] = 255;
+            }
+        }
+        // Tiny 2px interior foreground speck of label 1 inside label 0.
+        labels[6 * w + 14] = 1;
+        labels[6 * w + 15] = 1;
+        // Tiny 2px stray dust speck floating in outer background.
+        labels[w + 1] = 1;
+        labels[w + 2] = 1;
+
+        absorb_speckles(&mut labels, w, h, 2, 6);
+
+        for y in 10..12 {
+            for x in 10..12 {
+                assert_eq!(labels[y * w + x], 0, "interior pinhole ({x},{y}) should close");
+            }
+        }
+        assert_eq!(labels[6 * w + 14], 0);
+        assert_eq!(labels[6 * w + 15], 0);
+        assert_eq!(labels[w + 1], 255);
+        assert_eq!(labels[w + 2], 255);
+        // Outer background must stay untouched.
+        assert_eq!(labels[0], 255);
+        assert_eq!(labels[3 * w + 10], 255);
+
+        // End-to-end: a solid square with a 2x1 bg pinhole traces as 1 closed contour.
+        let mut img = RgbImage::from_pixel(120, 90, image::Rgb([29, 34, 43]));
+        for y in 20..70 {
+            for x in 35..85 {
+                img.put_pixel(x, y, image::Rgb([214, 51, 38]));
+            }
+        }
+        img.put_pixel(60, 45, image::Rgb([29, 34, 43]));
+        img.put_pixel(61, 45, image::Rgb([29, 34, 43]));
+        let res = trace_rgb_image(&img, &TraceOptions::default()).unwrap();
+        assert_eq!(res.contours, 1);
+    }
+
+    #[test]
+    fn interior_overlap_stays_inside_silhouette_and_emits_no_stroke() {
+        let (w, h) = (20usize, 20usize);
+        let mut labels = vec![255u8; w * h];
+        // Foreground block (4..16, 4..16): left half c0, right half c1.
+        for y in 4..16 {
+            for x in 4..16 {
+                labels[y * w + x] = if x < 10 { 0 } else { 1 };
+            }
+        }
+        let bg_mask: Vec<bool> = labels.iter().map(|&l| l == 255).collect();
+        let touches_bg = dilate_mask(&bg_mask, w, h, 1);
+        let mut mask0: Vec<bool> = labels.iter().map(|&l| l == 0).collect();
+
+        expand_layer_mask(&mut mask0, &labels, &touches_bg, (w, h), 0, 2, 1);
+
+        // Expanded 1px into interior c1 (x == 10, y in 5..15).
+        assert!(mask0[10 * w + 10], "c0 should tuck under interior c1");
+        // Never expanded into background or into c1 pixels touching background (y == 4 or y == 15).
+        assert!(!mask0[4 * w + 10], "c0 must not expand into silhouette rim of c1");
+        assert!(!mask0[15 * w + 10], "c0 must not expand into bottom silhouette rim of c1");
+        for (idx, &m) in mask0.iter().enumerate() {
+            if m {
+                assert_ne!(labels[idx], 255, "overlap leaked onto background at {idx}");
+            }
+        }
+
+        // End-to-end: default overlap emits stroke="none" and is deterministic; --no-overlap keeps stroke.
+        let mut img = RgbImage::from_pixel(160, 90, image::Rgb([29, 34, 43]));
+        for y in 20..70 {
+            for x in 60..140 {
+                let col = if x < 100 { [214, 51, 38] } else { [227, 143, 36] };
+                img.put_pixel(x, y, image::Rgb(col));
+            }
+        }
+        let a = trace_rgb_image(&img, &TraceOptions::default()).unwrap();
+        let b = trace_rgb_image(&img, &TraceOptions::default()).unwrap();
+        assert_eq!(a.svg, b.svg);
+        assert!(a.svg.contains("stroke=\"none\""));
+        assert!(!a.svg.contains("stroke-width="));
+
+        let no_ov = TraceOptions { overlap: false, ..TraceOptions::default() };
+        let c = trace_rgb_image(&img, &no_ov).unwrap();
+        assert!(c.svg.contains("stroke=\"var(--c0)\""));
+        assert!(c.svg.contains("stroke-width="));
+    }
+
+    #[test]
+    fn validates_curve_controls_and_presets() {
+        assert_eq!(TracePreset::parse("Sharp").unwrap(), TracePreset::Sharp);
+        assert_eq!(TracePreset::parse("lacy").unwrap(), TracePreset::Lacy);
+        assert_eq!(TracePreset::parse("ORGANIC").unwrap(), TracePreset::Organic);
+        assert!(TracePreset::parse("fuzzy").is_err());
+
+        let img = swatches();
+        for bad in [
+            TraceOptions { alphamax: -0.1, ..TraceOptions::default() },
+            TraceOptions { alphamax: 1.5, ..TraceOptions::default() },
+            TraceOptions { alphamax: f64::NAN, ..TraceOptions::default() },
+            TraceOptions { opttolerance: -0.1, ..TraceOptions::default() },
+            TraceOptions { opttolerance: 2.5, ..TraceOptions::default() },
+            TraceOptions { min_de: -1.0, ..TraceOptions::default() },
+            TraceOptions { min_de: 41.0, ..TraceOptions::default() },
+        ] {
+            assert!(trace_rgb_image(&img, &bad).is_err());
+        }
     }
 }
