@@ -4,7 +4,7 @@
 A 19 second loop on the suite's desk, the same Tuesday afternoon every
 Lamproom hero shows (Tue Nov 10, 14:32), under the real waybar. A click on
 the leaf opens the Daypress drawer on Today, which previews the day's pick;
-Calendar opens on November, whose days rotate through the seasonal pool;
+Calendar opens on November, showing November's dated plates;
 a click on Dec shows the dated December almanac with Dec 1's plate, and
 Apply Today puts it on the desk: the wallpaper fades from the desk's own
 gradient to the yew, as awww fades it. Back on Today, Paper regrades the
@@ -647,7 +647,7 @@ def catalog(d: Desk):
                     for f in ["All"] + [CAT_LABEL[c] for c in CATS] + ["Flagged"]], 6, 4, 4)
     shown = ORDER[:16]
     head = kit.HBox([label(f"PLATES (1-{len(shown)} OF {len(ORDER)})", "section", hexpand=True),
-                     # Page one of three: there is nothing earlier.
+                     # Page one: there is nothing earlier.
                      kit.Button("\u2039", ["pill", ":disabled"]), kit.Button("\u203a", "pill")], 6)
     cards = []
     for pid in shown:
@@ -691,12 +691,11 @@ DRAWN_PLATES: set = set()
 look = panel
 
 
-# The story's moments. Nov 10 resolves to Cedrus libani from the seasonal
-# pool, and nothing is applied yet; Dec 1 is the yew's dated slot. What each
-# drawer says was checked against `daypress-board --shot` run on these
-# states (an isolated config and state, the clock set to Nov 10 14:32).
-FRESH = Desk("cedrus-libani")
-DECEMBER = Desk("cedrus-libani", month=12, day=1)
+# The story's moments. Nov 10 resolves to its dated plate (Mycena leaiana),
+# and nothing is applied yet; Dec 1 is the yew's dated slot.
+NOV10 = BY_SLOT["11-10"]["id"] if "11-10" in BY_SLOT else "cedrus-libani"
+FRESH = Desk(NOV10)
+DECEMBER = Desk(NOV10, month=12, day=1)
 APPLIED = Desk("taxus-baccata", current="taxus-baccata", month=12, day=1)
 PAPER = Desk("taxus-baccata", "warm-paper", current="taxus-baccata", month=12, day=1)
 PINNED = Desk("taxus-baccata", "warm-paper", current="taxus-baccata", pinned=True, month=12, day=1)
@@ -770,9 +769,9 @@ STILL = 9.0  # reduced motion: Today with the yew on the desk
 
 ALT = (
     "A dark desktop under a floating Gantry bar of frosted pills. The arrow in the bar slides out the quiet "
-    "lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info "
+    "lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Mycena leaiana, with its Species Info "
     "Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. "
-    "Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a "
+    "Calendar shows twelve themed months, showing November's dated plates; a "
     "click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop "
     "from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the "
     "drawer and the desktop alike, and Pin brings the leaf out into the bar, amber with the word pin. The drawer closes and the "
@@ -814,14 +813,23 @@ def fade_points(spans):
     return pts
 
 
-hero.svg.add(plate_defs({"taxus-baccata", "cedrus-libani"}, icon_defs()))
-wallpaper("nord", [(APPLY, REGRADE + FADE)])
-wallpaper("warm-paper", [(REGRADE, CLEAR)])
-
-# The drawer.
+# The drawer (computed first so plate_defs includes every rendered specimen).
 fresh, cal, dec = look(FRESH, "Today"), look(FRESH, "Calendar"), look(DECEMBER, "Calendar")
 dec_applied, applied = look(APPLIED, "Calendar"), look(APPLIED, "Today")
 paper, pinned = look(PAPER, "Today"), look(PINNED, "Today")
+all_plates = (
+    {"taxus-baccata"}
+    | fresh.plates
+    | cal.plates
+    | dec.plates
+    | dec_applied.plates
+    | applied.plates
+    | paper.plates
+    | pinned.plates
+)
+hero.svg.add(plate_defs(all_plates, icon_defs()))
+wallpaper("nord", [(APPLY, REGRADE + FADE)])
+wallpaper("warm-paper", [(REGRADE, CLEAR)])
 drawer = hero.panel("custom/daypress", [
     (0.0, fresh), (CLICK_CAL + 0.05, cal), (CLICK_DEC + 0.05, dec), (APPLY, dec_applied),
     (CLICK_TODAY + 0.05, applied), (REGRADE, paper), (CLICK_PIN + LAG, pinned)], OPEN, CLICK_OUT + 0.05)

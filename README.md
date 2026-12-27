@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. The arrow in the bar slides out the quiet lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Cedrus libani, with its Species Info Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. Calendar shows twelve themed months, November's days dimmed as they rotate through the seasonal pool; a click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the drawer and the desktop alike, and Pin brings the leaf out into the bar, amber with the word pin. The drawer closes and the view rises to the plate's card on the desktop.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. The arrow in the bar slides out the quiet lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Mycena leaiana, with its Species Info Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. Calendar shows twelve themed months, showing November's dated plates; a click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the drawer and the desktop alike, and Pin brings the leaf out into the bar, amber with the word pin. The drawer closes and the view rises to the plate's card on the desktop.">
 </p>
 
 <!-- docs -->
@@ -25,7 +25,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
-Daypress turns flat botanical specimen plates into resolution-independent SVG artwork and renders them at any display resolution and shape with OKLCH palette harmonization, subtle vignette matting, and an optional left-side Species Info Card. It includes a native vector tracer, a scriptable CLI, a Waybar status lamp (`custom/daypress`), a GTK4 Layer-Shell drawer (`daypress-board`), and a 33-plate curated starter almanac covering all 31 days of December plus spring and summer seeds.
+Daypress turns flat botanical specimen plates into resolution-independent SVG artwork and renders them at any display resolution and shape with OKLCH palette harmonization, subtle vignette matting, and an optional left-side Species Info Card. It includes a native vector tracer, a scriptable CLI, a Waybar status lamp (`custom/daypress`), a GTK4 Layer-Shell drawer (`daypress-board`), and a 365-plate curated botanical almanac covering every day of the year.
 
 ---
 
@@ -47,7 +47,7 @@ Every plate stores its traced fills as semantic CSS tokens (`--bg`, `--c0..--c11
 
 ![Theme comparison strip](docs/assets/examples/theme-strip.png)
 
-### December Botanical Almanac (31 Curated Plates + Seasonal Seeds)
+### Botanical Almanac (365 Curated Plates, December Sample)
 
 ![December specimen gallery](docs/assets/examples/december-gallery.png)
 
