@@ -1,0 +1,872 @@
+//! Built-in Wayland wallpaper daemon (`daypress daemon`) using
+//! `zwlr-layer-shell-v1` background surfaces and `wl_shm` with smooth
+//! linear alpha crossfades.
+
+use anyhow::{Context, Result, anyhow};
+use daypress_core::paths;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Default crossfade duration in milliseconds.
+pub const DEFAULT_FADE_MS: u64 = 2000;
+
+/// Scale-cover `src` RGBA pixels into a `dst_w x dst_h` XRGB8888 (little-endian BGRX) buffer.
+#[cfg(any(target_os = "linux", test))]
+pub fn scale_cover_bgrx(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+    if src_w == 0 || src_h == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let fw = dst_w as f64;
+    let fh = dst_h as f64;
+    let scale = (fw / sw).max(fh / sh);
+    let vis_w = fw / scale;
+    let vis_h = fh / scale;
+    let off_x = (sw - vis_w) * 0.5;
+    let off_y = (sh - vis_h) * 0.5;
+    let max_x = (src_w - 1) as i32;
+    let max_y = (src_h - 1) as i32;
+
+    // Precompute horizontal sample indices and weights once.
+    let mut xs = Vec::with_capacity(dw);
+    for x in 0..dw {
+        let sx = (off_x + (x as f64 + 0.5) / scale - 0.5).clamp(0.0, max_x as f64);
+        let x0 = sx.floor() as i32;
+        let x1 = (x0 + 1).min(max_x);
+        let tx = (sx - x0 as f64) as f32;
+        xs.push((x0 as usize, x1 as usize, tx));
+    }
+
+    for y in 0..dh {
+        let sy = (off_y + (y as f64 + 0.5) / scale - 0.5).clamp(0.0, max_y as f64);
+        let y0 = sy.floor() as i32;
+        let y1 = (y0 + 1).min(max_y);
+        let ty = (sy - y0 as f64) as f32;
+        let ity = 1.0 - ty;
+        let row0 = y0 as usize * src_w as usize * 4;
+        let row1 = y1 as usize * src_w as usize * 4;
+        let dst_row = y * dw * 4;
+
+        for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
+            let itx = 1.0 - tx;
+            let i00 = row0 + x0 * 4;
+            let i10 = row0 + x1 * 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let w00 = itx * ity;
+            let w10 = tx * ity;
+            let w01 = itx * ty;
+            let w11 = tx * ty;
+
+            let r = src[i00] as f32 * w00
+                + src[i10] as f32 * w10
+                + src[i01] as f32 * w01
+                + src[i11] as f32 * w11;
+            let g = src[i00 + 1] as f32 * w00
+                + src[i10 + 1] as f32 * w10
+                + src[i01 + 1] as f32 * w01
+                + src[i11 + 1] as f32 * w11;
+            let b = src[i00 + 2] as f32 * w00
+                + src[i10 + 2] as f32 * w10
+                + src[i01 + 2] as f32 * w01
+                + src[i11 + 2] as f32 * w11;
+
+            let di = dst_row + x * 4;
+            out[di] = b.round().clamp(0.0, 255.0) as u8;
+            out[di + 1] = g.round().clamp(0.0, 255.0) as u8;
+            out[di + 2] = r.round().clamp(0.0, 255.0) as u8;
+            out[di + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Blend `prev` -> `curr` BGRX buffers at `alpha_q8` (0..=256) into `dst`.
+#[cfg(any(target_os = "linux", test))]
+pub fn blend_bgrx(prev: &[u8], curr: &[u8], dst: &mut [u8], alpha_q8: u32) {
+    let a = alpha_q8.min(256);
+    if a >= 256 {
+        let len = dst.len().min(curr.len());
+        dst[..len].copy_from_slice(&curr[..len]);
+        return;
+    }
+    if a == 0 {
+        let len = dst.len().min(prev.len());
+        dst[..len].copy_from_slice(&prev[..len]);
+        return;
+    }
+    let inv = 256 - a;
+    for ((d, &p), &c) in dst.iter_mut().zip(prev.iter()).zip(curr.iter()) {
+        *d = ((u32::from(p) * inv + u32::from(c) * a + 128) >> 8) as u8;
+    }
+}
+
+/// Smoothstep easing on `t` in `0.0..=1.0`.
+#[cfg(any(target_os = "linux", test))]
+pub fn smoothstep(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Send one JSON request line to `daypress daemon` and return the decoded reply.
+pub fn request(msg: &Value, timeout: Duration) -> Result<Value> {
+    let mut sock = UnixStream::connect(paths::daemon_socket())
+        .with_context(|| format!("connecting to {}", paths::daemon_socket().display()))?;
+    sock.set_read_timeout(Some(timeout))?;
+    sock.set_write_timeout(Some(timeout))?;
+    let mut line = serde_json::to_string(msg)?;
+    line.push('\n');
+    sock.write_all(line.as_bytes())?;
+    let mut reply = String::new();
+    BufReader::new(sock).read_line(&mut reply)?;
+    serde_json::from_str(&reply).with_context(|| format!("invalid daemon reply: {reply:?}"))
+}
+
+/// Check whether `daypress daemon` answers `ping`.
+pub fn daemon_alive() -> bool {
+    request(&json!({ "cmd": "ping" }), Duration::from_millis(500))
+        .is_ok_and(|v| v["ok"].as_bool() == Some(true))
+}
+
+/// Start `daypress daemon` when not running (preferring `daypress.service`
+/// outside isolated test runs), and wait until its socket answers.
+pub fn ensure_daemon() -> Result<()> {
+    if daemon_alive() {
+        return Ok(());
+    }
+    let started_unit = !paths::is_isolated()
+        && Command::new("systemctl")
+            .args(["--user", "start", "daypress.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !started_unit {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().unwrap_or_else(|_| "daypress".into());
+        // Spawn in a transient systemd user unit so callers running inside a
+        // KillMode=control-group unit (such as Switchyard tasks) do not tear
+        // down the wallpaper daemon when the apply command exits.
+        let started_transient = !paths::is_isolated() && {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(["--user", "--collect", "--unit=daypress-daemon"]);
+            for key in [
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    let mut arg = std::ffi::OsString::from("--setenv=");
+                    arg.push(key);
+                    arg.push("=");
+                    arg.push(val);
+                    cmd.arg(arg);
+                }
+            }
+            cmd.arg("--")
+                .arg(&exe)
+                .arg("daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !started_transient {
+            Command::new(exe)
+                .arg("daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .context("spawning daypress daemon")?;
+        }
+    }
+    for _ in 0..60 {
+        if daemon_alive() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(anyhow!("daypress daemon did not answer on {}", paths::daemon_socket().display()))
+}
+
+/// Apply `png_path` via the built-in daemon, starting it if needed.
+pub fn apply_via_daemon(png_path: &Path, duration_ms: u64) -> Result<()> {
+    ensure_daemon()?;
+    let reply = request(
+        &json!({
+            "cmd": "apply",
+            "path": png_path.to_string_lossy(),
+            "duration_ms": duration_ms,
+        }),
+        Duration::from_secs(15),
+    )?;
+    if reply["ok"].as_bool() == Some(true) {
+        Ok(())
+    } else {
+        let msg = reply["error"].as_str().unwrap_or("unknown daemon error");
+        Err(anyhow!("daypress daemon apply failed: {msg}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_daemon() -> Result<i32> {
+    linux::run()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_daemon() -> Result<i32> {
+    Err(anyhow!("daypress daemon is only supported on Linux Wayland"))
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{blend_bgrx, scale_cover_bgrx, smoothstep};
+    use anyhow::{Context, Result, anyhow};
+    use daypress_core::fsutil::FileLock;
+    use daypress_core::paths;
+    use image::RgbaImage;
+    use serde_json::{Value, json};
+    use smithay_client_toolkit::{
+        compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+        delegate_registry,
+        output::{OutputHandler, OutputState},
+        reexports::{
+            calloop::{
+                EventLoop,
+                channel::{self, Event as ChannelEvent},
+            },
+            calloop_wayland_source::WaylandSource,
+        },
+        registry::{ProvidesRegistryState, RegistryState},
+        registry_handlers,
+        shell::{
+            WaylandSurface,
+            wlr_layer::{
+                Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+                LayerSurfaceConfigure,
+            },
+        },
+        shm::{Shm, ShmHandler, slot::SlotPool},
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use wayland_client::{
+        Connection, QueueHandle,
+        globals::registry_queue_init,
+        protocol::{wl_output, wl_shm, wl_surface},
+    };
+
+    enum Cmd {
+        Apply { path: PathBuf, duration_ms: u64, reply: std::sync::mpsc::Sender<Result<()>> },
+        Status { reply: std::sync::mpsc::Sender<Value> },
+        Quit { reply: std::sync::mpsc::Sender<()> },
+    }
+
+    struct OutputSurface {
+        output: wl_output::WlOutput,
+        layer: LayerSurface,
+        pool: Option<SlotPool>,
+        logical: (u32, u32),
+        scale: i32,
+        configured: bool,
+        prev_scaled: Option<Vec<u8>>,
+        curr_scaled: Option<Vec<u8>>,
+        fade_start: Option<Instant>,
+        fade_dur: Duration,
+        frame_pending: bool,
+        needs_draw: bool,
+        last_path: Option<PathBuf>,
+    }
+
+    impl OutputSurface {
+        fn phys_size(&self) -> (u32, u32) {
+            let s = self.scale.max(1) as u32;
+            (self.logical.0.saturating_mul(s), self.logical.1.saturating_mul(s))
+        }
+
+        fn ensure_pool(&mut self, shm: &Shm) -> Result<&mut SlotPool> {
+            let (pw, ph) = self.phys_size();
+            let needed = (pw as usize).saturating_mul(ph as usize).saturating_mul(4).max(4096);
+            if self.pool.is_none() {
+                self.pool = Some(SlotPool::new(needed * 2, shm)?);
+            }
+            Ok(self.pool.as_mut().expect("pool initialized"))
+        }
+
+        fn set_image(&mut self, img: &RgbaImage, path: &Path, duration: Duration, now: Instant) {
+            let (pw, ph) = self.phys_size();
+            if pw == 0 || ph == 0 {
+                return;
+            }
+            let next = scale_cover_bgrx(img.as_raw(), img.width(), img.height(), pw, ph);
+            if duration.is_zero() || self.curr_scaled.is_none() {
+                self.prev_scaled = None;
+                self.curr_scaled = Some(next);
+                self.fade_start = None;
+                self.fade_dur = Duration::ZERO;
+            } else {
+                // If a fade was mid-flight, freeze the current blended look as prev.
+                let start_buf = if let (Some(prev), Some(curr), Some(t0)) =
+                    (&self.prev_scaled, &self.curr_scaled, self.fade_start)
+                {
+                    let elapsed = now.saturating_duration_since(t0).as_secs_f32();
+                    let frac = smoothstep(elapsed / self.fade_dur.as_secs_f32().max(0.001));
+                    let a = (frac * 256.0).round() as u32;
+                    let mut mid = vec![0u8; curr.len()];
+                    blend_bgrx(prev, curr, &mut mid, a);
+                    mid
+                } else {
+                    self.curr_scaled.take().unwrap_or_default()
+                };
+                self.prev_scaled = Some(start_buf);
+                self.curr_scaled = Some(next);
+                self.fade_start = Some(now);
+                self.fade_dur = duration;
+            }
+            self.last_path = Some(path.to_path_buf());
+            self.needs_draw = true;
+        }
+
+        fn draw(&mut self, shm: &Shm, qh: &QueueHandle<App>, now: Instant) -> Result<()> {
+            if !self.configured {
+                return Ok(());
+            }
+            let (pw, ph) = self.phys_size();
+            if pw == 0 || ph == 0 {
+                return Ok(());
+            }
+            let Some(curr) = self.curr_scaled.as_ref() else {
+                return Ok(());
+            };
+            let stride = (pw * 4) as i32;
+            let expected = (pw as usize) * (ph as usize) * 4;
+            if curr.len() != expected {
+                return Ok(());
+            }
+
+            let alpha_q8 = match (self.prev_scaled.as_ref(), self.fade_start) {
+                (Some(_), Some(t0)) if !self.fade_dur.is_zero() => {
+                    let elapsed = now.saturating_duration_since(t0).as_secs_f32();
+                    let frac = (elapsed / self.fade_dur.as_secs_f32()).clamp(0.0, 1.0);
+                    (smoothstep(frac) * 256.0).round() as u32
+                }
+                _ => 256,
+            };
+
+            self.ensure_pool(shm)?;
+            let prev_opt = self.prev_scaled.as_ref();
+            let curr_ref = self.curr_scaled.as_ref().expect("curr exists");
+            let pool = self.pool.as_mut().expect("pool initialized");
+            let (buf, canvas) =
+                pool.create_buffer(pw as i32, ph as i32, stride, wl_shm::Format::Xrgb8888)?;
+            if let Some(prev) = prev_opt
+                && alpha_q8 < 256
+                && prev.len() == expected
+            {
+                blend_bgrx(prev, curr_ref, &mut canvas[..expected], alpha_q8);
+            } else {
+                canvas[..expected].copy_from_slice(curr_ref);
+            }
+
+            let surface = self.layer.wl_surface();
+            surface.set_buffer_scale(self.scale.max(1));
+            buf.attach_to(surface).map_err(|e| anyhow!("attaching shm buffer: {e}"))?;
+            surface.damage_buffer(0, 0, pw as i32, ph as i32);
+
+            if alpha_q8 < 256 {
+                surface.frame(qh, FrameCallbackData(surface.clone()));
+                self.frame_pending = true;
+            } else {
+                self.prev_scaled = None;
+                self.fade_start = None;
+                self.frame_pending = false;
+            }
+            self.needs_draw = false;
+            surface.commit();
+            Ok(())
+        }
+    }
+
+    struct App {
+        registry: RegistryState,
+        outputs_state: OutputState,
+        compositor: CompositorState,
+        layer_shell: LayerShell,
+        shm: Shm,
+        outs: Vec<OutputSurface>,
+        current_image: Option<(PathBuf, Arc<RgbaImage>)>,
+        should_quit: bool,
+    }
+
+    impl App {
+        fn add_output(&mut self, output: wl_output::WlOutput, qh: &QueueHandle<Self>) {
+            if self.outs.iter().any(|o| o.output == output) {
+                return;
+            }
+            let info = self.outputs_state.info(&output);
+            let scale = info.as_ref().map_or(1, |i| i.scale_factor.max(1));
+            let logical = info
+                .as_ref()
+                .and_then(|i| i.logical_size)
+                .map_or((0, 0), |(w, h)| (w.max(0) as u32, h.max(0) as u32));
+            let surface = self.compositor.create_surface(qh);
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                surface,
+                Layer::Background,
+                Some("daypress-wallpaper"),
+                Some(&output),
+            );
+            layer.set_anchor(Anchor::all());
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_size(0, 0);
+            layer.commit();
+            self.outs.push(OutputSurface {
+                output,
+                layer,
+                pool: None,
+                logical,
+                scale,
+                configured: false,
+                prev_scaled: None,
+                curr_scaled: None,
+                fade_start: None,
+                fade_dur: Duration::ZERO,
+                frame_pending: false,
+                needs_draw: false,
+                last_path: None,
+            });
+        }
+
+        fn remove_output(&mut self, output: &wl_output::WlOutput) {
+            self.outs.retain(|o| &o.output != output);
+        }
+
+        fn apply_image(
+            &mut self,
+            path: PathBuf,
+            duration: Duration,
+            qh: &QueueHandle<Self>,
+        ) -> Result<()> {
+            let decoded = image::open(&path)
+                .with_context(|| format!("decoding {}", path.display()))?
+                .into_rgba8();
+            let img = Arc::new(decoded);
+            let now = Instant::now();
+            self.current_image = Some((path.clone(), img.clone()));
+            for out in &mut self.outs {
+                out.set_image(&img, &path, duration, now);
+                if out.configured && !out.frame_pending {
+                    let _ = out.draw(&self.shm, qh, now);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl CompositorHandler for App {
+        fn scale_factor_changed(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            surface: &wl_surface::WlSurface,
+            new_factor: i32,
+        ) {
+            let Some(out) = self.outs.iter_mut().find(|o| o.layer.wl_surface() == surface) else {
+                return;
+            };
+            let s = new_factor.max(1);
+            if out.scale != s {
+                out.scale = s;
+                out.pool = None;
+                if let Some((path, img)) = &self.current_image {
+                    let now = Instant::now();
+                    out.set_image(img, path, Duration::ZERO, now);
+                    if out.configured && !out.frame_pending {
+                        let _ = out.draw(&self.shm, qh, now);
+                    }
+                }
+            }
+        }
+
+        fn transform_changed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: wl_output::Transform,
+        ) {
+        }
+
+        fn frame(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            surface: &wl_surface::WlSurface,
+            _: u32,
+        ) {
+            let Some(out) = self.outs.iter_mut().find(|o| o.layer.wl_surface() == surface) else {
+                return;
+            };
+            out.frame_pending = false;
+            if out.fade_start.is_some() || out.needs_draw {
+                let _ = out.draw(&self.shm, qh, Instant::now());
+            }
+        }
+
+        fn surface_enter(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: &wl_output::WlOutput,
+        ) {
+        }
+
+        fn surface_leave(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: &wl_output::WlOutput,
+        ) {
+        }
+    }
+
+    impl OutputHandler for App {
+        fn output_state(&mut self) -> &mut OutputState {
+            &mut self.outputs_state
+        }
+
+        fn new_output(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            output: wl_output::WlOutput,
+        ) {
+            self.add_output(output, qh);
+        }
+
+        fn update_output(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            output: wl_output::WlOutput,
+        ) {
+            let info = self.outputs_state.info(&output);
+            let Some(out) = self.outs.iter_mut().find(|o| o.output == output) else {
+                return;
+            };
+            if let Some(i) = info {
+                let new_scale = i.scale_factor.max(1);
+                let changed = new_scale != out.scale;
+                out.scale = new_scale;
+                if changed {
+                    out.pool = None;
+                    if let Some((path, img)) = &self.current_image {
+                        let now = Instant::now();
+                        out.set_image(img, path, Duration::ZERO, now);
+                        if out.configured && !out.frame_pending {
+                            let _ = out.draw(&self.shm, qh, now);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn output_destroyed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            output: wl_output::WlOutput,
+        ) {
+            self.remove_output(&output);
+        }
+    }
+
+    impl LayerShellHandler for App {
+        fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+            self.outs.retain(|o| &o.layer != layer);
+        }
+
+        fn configure(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            layer: &LayerSurface,
+            configure: LayerSurfaceConfigure,
+            _: u32,
+        ) {
+            let Some(out) = self.outs.iter_mut().find(|o| &o.layer == layer) else {
+                return;
+            };
+            let (w, h) = configure.new_size;
+            let resized = w > 0 && h > 0 && (w, h) != out.logical;
+            if w > 0 && h > 0 {
+                out.logical = (w, h);
+            }
+            if resized {
+                out.pool = None;
+            }
+            out.configured = true;
+            if let Some((path, img)) = &self.current_image {
+                let now = Instant::now();
+                if resized
+                    || out.curr_scaled.is_none()
+                    || out.last_path.as_deref() != Some(path.as_path())
+                {
+                    out.set_image(img, path, Duration::ZERO, now);
+                }
+                if !out.frame_pending {
+                    let _ = out.draw(&self.shm, qh, now);
+                }
+            }
+        }
+    }
+
+    impl ShmHandler for App {
+        fn shm_state(&mut self) -> &mut Shm {
+            &mut self.shm
+        }
+    }
+
+    impl ProvidesRegistryState for App {
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.registry
+        }
+        registry_handlers![OutputState];
+    }
+
+    delegate_registry!(App);
+    smithay_client_toolkit::delegate_dispatch2!(App);
+
+    fn spawn_socket_server(sock_path: PathBuf, tx: channel::Sender<Cmd>) -> Result<()> {
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)
+            .with_context(|| format!("binding {}", sock_path.display()))?;
+        std::thread::Builder::new().name("daypress-sock".into()).spawn(move || {
+            for stream in listener.incoming() {
+                let stream = match stream {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("daypress daemon: accept failed: {e}");
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    handle_client(stream, tx);
+                });
+            }
+        })?;
+        Ok(())
+    }
+
+    fn handle_client(mut stream: UnixStream, tx: channel::Sender<Cmd>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let Ok(cloned) = stream.try_clone() else { return };
+        let mut line = String::new();
+        if BufReader::new(cloned).read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let parsed: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(stream, "{}", json!({ "ok": false, "error": e.to_string() }));
+                return;
+            }
+        };
+        let reply = match parsed["cmd"].as_str() {
+            Some("ping") => json!({ "ok": true }),
+            Some("status") => {
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                if tx.send(Cmd::Status { reply: rtx }).is_ok() {
+                    rrx.recv_timeout(Duration::from_secs(5))
+                        .unwrap_or_else(|_| json!({ "ok": false, "error": "timeout" }))
+                } else {
+                    json!({ "ok": false, "error": "daemon stopped" })
+                }
+            }
+            Some("apply") => {
+                let Some(path) = parsed["path"].as_str().map(PathBuf::from) else {
+                    let _ = writeln!(stream, "{}", json!({ "ok": false, "error": "missing path" }));
+                    return;
+                };
+                let duration_ms = parsed["duration_ms"].as_u64().unwrap_or(super::DEFAULT_FADE_MS);
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                if tx.send(Cmd::Apply { path, duration_ms, reply: rtx }).is_ok() {
+                    match rrx.recv_timeout(Duration::from_secs(15)) {
+                        Ok(Ok(())) => json!({ "ok": true }),
+                        Ok(Err(e)) => json!({ "ok": false, "error": format!("{e:#}") }),
+                        Err(_) => json!({ "ok": false, "error": "timeout" }),
+                    }
+                } else {
+                    json!({ "ok": false, "error": "daemon stopped" })
+                }
+            }
+            Some("quit") => {
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                let _ = tx.send(Cmd::Quit { reply: rtx });
+                let _ = rrx.recv_timeout(Duration::from_secs(2));
+                json!({ "ok": true })
+            }
+            other => json!({ "ok": false, "error": format!("unknown cmd {other:?}") }),
+        };
+        let _ = writeln!(stream, "{reply}");
+    }
+
+    pub fn run() -> Result<i32> {
+        let _lock = match FileLock::try_acquire(&paths::daemon_lock()) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let sock_path = paths::daemon_socket();
+        let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
+        let (globals, mut event_queue) = registry_queue_init::<App>(&conn)?;
+        let qh = event_queue.handle();
+
+        let compositor =
+            CompositorState::bind(&globals, &qh).context("compositor missing wl_compositor")?;
+        let layer_shell =
+            LayerShell::bind(&globals, &qh).context("compositor missing zwlr_layer_shell_v1")?;
+        let shm = Shm::bind(&globals, &qh).context("compositor missing wl_shm")?;
+        let outputs_state = OutputState::new(&globals, &qh);
+        let registry = RegistryState::new(&globals);
+
+        let mut app = App {
+            registry,
+            outputs_state,
+            compositor,
+            layer_shell,
+            shm,
+            outs: Vec::new(),
+            current_image: None,
+            should_quit: false,
+        };
+
+        event_queue.roundtrip(&mut app).context("initial Wayland output roundtrip")?;
+        for output in app.outputs_state.outputs() {
+            app.add_output(output, &qh);
+        }
+
+        let last_png = paths::last_render_png();
+        if last_png.is_file()
+            && let Err(e) = app.apply_image(last_png, Duration::ZERO, &qh)
+        {
+            eprintln!("daypress daemon: initial image failed: {e:#}");
+        }
+
+        let (tx, rx) = channel::channel::<Cmd>();
+        spawn_socket_server(sock_path.clone(), tx)?;
+
+        let mut event_loop: EventLoop<'_, App> = EventLoop::try_new()?;
+        let loop_handle = event_loop.handle();
+        WaylandSource::new(conn.clone(), event_queue)
+            .insert(loop_handle.clone())
+            .map_err(|e| anyhow!("inserting Wayland source: {e}"))?;
+        loop_handle
+            .insert_source(rx, move |event, _, state| {
+                if let ChannelEvent::Msg(cmd) = event {
+                    match cmd {
+                        Cmd::Apply { path, duration_ms, reply } => {
+                            let res = state.apply_image(
+                                path,
+                                Duration::from_millis(duration_ms.min(10_000)),
+                                &qh,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        Cmd::Status { reply } => {
+                            let outputs: Vec<Value> = state
+                                .outs
+                                .iter()
+                                .map(|o| {
+                                    json!({
+                                        "width": o.logical.0,
+                                        "height": o.logical.1,
+                                        "scale": o.scale,
+                                        "configured": o.configured,
+                                        "fading": o.fade_start.is_some(),
+                                    })
+                                })
+                                .collect();
+                            let _ = reply.send(json!({
+                                "ok": true,
+                                "outputs": outputs,
+                                "image": state.current_image.as_ref().map(|(p, _)| p.display().to_string()),
+                            }));
+                        }
+                        Cmd::Quit { reply } => {
+                            state.should_quit = true;
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("inserting command channel: {e}"))?;
+
+        while !app.should_quit {
+            event_loop.dispatch(None, &mut app)?;
+            let _ = conn.flush();
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_cover_preserves_solid_color_and_output_size() {
+        // 4x2 solid red RGBA image -> 2x4 BGRX output.
+        let src: Vec<u8> = [200u8, 50, 25, 255].repeat(8);
+        let out = scale_cover_bgrx(&src, 4, 2, 2, 4);
+        assert_eq!(out.len(), 2 * 4 * 4);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(*px, [25, 50, 200, 255]);
+        }
+    }
+
+    #[test]
+    fn blend_interpolates_endpoints_and_midpoint() {
+        let prev = [0u8, 0, 0, 255];
+        let curr = [200u8, 100, 50, 255];
+        let mut dst = [0u8; 4];
+
+        blend_bgrx(&prev, &curr, &mut dst, 0);
+        assert_eq!(dst, prev);
+
+        blend_bgrx(&prev, &curr, &mut dst, 128);
+        assert_eq!(dst, [100, 50, 25, 255]);
+
+        blend_bgrx(&prev, &curr, &mut dst, 256);
+        assert_eq!(dst, curr);
+    }
+}

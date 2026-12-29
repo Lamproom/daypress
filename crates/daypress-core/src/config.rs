@@ -37,6 +37,22 @@ pub struct ThemeSyncConfig {
     pub font: Option<String>,
 }
 
+pub const DEFAULT_APPLY_CMD: &str =
+    "awww img {path} --transition-type fade --transition-duration 2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WallpaperBackend {
+    /// Use the built-in Wayland layer-shell daemon on Linux unless `apply_cmd`
+    /// was customized or `DAYPRESS_APPLY_CMD` is set.
+    #[default]
+    Auto,
+    /// Always apply via the built-in `daypress daemon` layer-shell surfaces.
+    Builtin,
+    /// Always run `apply_cmd`.
+    Command,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -49,6 +65,7 @@ pub struct Config {
     pub height: u32,
     pub min_stock_days: usize,
     pub cycle: CycleMode,
+    pub backend: WallpaperBackend,
     pub apply_cmd: String,
     pub plates_dir: Option<String>,
     pub bar: BarConfig,
@@ -67,7 +84,8 @@ impl Default for Config {
             height: 1440,
             min_stock_days: 7,
             cycle: CycleMode::Almanac,
-            apply_cmd: "awww img {path} --transition-type fade --transition-duration 2".to_string(),
+            backend: WallpaperBackend::Auto,
+            apply_cmd: DEFAULT_APPLY_CMD.to_string(),
             plates_dir: None,
             bar: BarConfig::default(),
             theme_sync: ThemeSyncConfig::default(),
@@ -76,6 +94,28 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Pick the active wallpaper backend, honoring `DAYPRESS_APPLY_CMD` and
+    /// customized `apply_cmd` when `backend` is `auto`.
+    pub fn resolved_backend(
+        &self,
+        env_apply_cmd: Option<&str>,
+        linux_wayland: bool,
+    ) -> WallpaperBackend {
+        match self.backend {
+            WallpaperBackend::Builtin => WallpaperBackend::Builtin,
+            WallpaperBackend::Command => WallpaperBackend::Command,
+            WallpaperBackend::Auto => {
+                let env_set = env_apply_cmd.is_some_and(|c| !c.trim().is_empty());
+                let custom_cmd = self.apply_cmd.trim() != DEFAULT_APPLY_CMD;
+                if !env_set && !custom_cmd && linux_wayland {
+                    WallpaperBackend::Builtin
+                } else {
+                    WallpaperBackend::Command
+                }
+            }
+        }
+    }
+
     /// Load configuration from `path`, returning `Config::default()` if the file does not exist.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
@@ -150,5 +190,23 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&tmp).unwrap();
         assert_eq!(cfg.theme_sync.font.as_deref(), Some("Iosevka"));
+    }
+
+    #[test]
+    fn backend_selection_honors_auto_builtin_and_overrides() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.resolved_backend(None, true), WallpaperBackend::Builtin);
+        assert_eq!(cfg.resolved_backend(None, false), WallpaperBackend::Command);
+        assert_eq!(cfg.resolved_backend(Some("true"), true), WallpaperBackend::Command);
+
+        cfg.apply_cmd = "swaybg -i {path}".into();
+        assert_eq!(cfg.resolved_backend(None, true), WallpaperBackend::Command);
+
+        cfg.backend = WallpaperBackend::Builtin;
+        assert_eq!(cfg.resolved_backend(Some("true"), true), WallpaperBackend::Builtin);
+
+        cfg.backend = WallpaperBackend::Command;
+        cfg.apply_cmd = DEFAULT_APPLY_CMD.into();
+        assert_eq!(cfg.resolved_backend(None, true), WallpaperBackend::Command);
     }
 }

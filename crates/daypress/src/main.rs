@@ -2,12 +2,13 @@
 
 mod args;
 mod bar_watch;
+mod wallpaper;
 
 use anyhow::{Context, Result, anyhow, bail};
 use args::Args;
 use chrono::{Datelike, Local, NaiveDate};
 use daypress_core::almanac::{Almanac, Category, is_mm_dd, month_theme};
-use daypress_core::config::Config;
+use daypress_core::config::{Config, WallpaperBackend};
 use daypress_core::fsutil::{FileLock, write_atomic, write_atomic_nosync};
 use daypress_core::lamp::{Lamp, Loaded};
 use daypress_core::oklch::ThemePreset;
@@ -31,9 +32,10 @@ daypress: daily botanical vector wallpapers for Wayland
 
 Usage:
   daypress bar                    Waybar custom module (prints JSON lines on changes)
+  daypress daemon                 Run the built-in Wayland layer-shell wallpaper daemon
   daypress toggle [--center]      Open or close the daypress-board drawer
   daypress show [--center]        Open the daypress-board drawer
-  daypress apply [opts]           Render and apply today's wallpaper via awww
+  daypress apply [opts]           Render and apply today's wallpaper (builtin daemon or apply_cmd)
                                   (--plate keeps it for the day; --dry-run only renders)
      [--date YYYY-MM-DD] [--plate <id>] [--theme <name>] [--no-card] [--dry-run]
   daypress next                   Swap today to the next in-season plate and apply
@@ -295,7 +297,16 @@ fn put_on_desktop(desk: &Desk, plate_id: &str, opts: &ApplyOpts<'_>) -> Result<P
     render::render_to_cache_file(&raw_svg, plate, &r_opts, &out)?;
     if !opts.dry_run {
         let env = std::env::var("DAYPRESS_APPLY_CMD").ok().filter(|c| !c.trim().is_empty());
-        run_apply_command(env.as_deref().unwrap_or(&cfg.apply_cmd), &out, APPLY_TIMEOUT)?;
+        let linux_wayland =
+            cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+        match cfg.resolved_backend(env.as_deref(), linux_wayland) {
+            WallpaperBackend::Builtin => {
+                wallpaper::apply_via_daemon(&out, wallpaper::DEFAULT_FADE_MS)?;
+            }
+            WallpaperBackend::Command | WallpaperBackend::Auto => {
+                run_apply_command(env.as_deref().unwrap_or(&cfg.apply_cmd), &out, APPLY_TIMEOUT)?;
+            }
+        }
         let stamp = render_stamp(desk, plate, &date_label, &theme, show_card);
         let _ = write_atomic_nosync(&paths::last_render_stamp(), stamp.as_bytes());
     }
@@ -334,6 +345,10 @@ fn run(argv: &[String]) -> Result<i32> {
     let args = Args::new(cmd, &argv[1..]);
     match cmd.as_str() {
         "bar" => cmd_bar(args),
+        "daemon" => {
+            args.finish()?;
+            wallpaper::run_daemon()
+        }
         "toggle" | "show" => cmd_toggle(args),
         "apply" => cmd_apply(args),
         "next" => cmd_next(args),
@@ -1028,14 +1043,40 @@ fn cmd_stock_check(mut args: Args) -> Result<i32> {
 fn cmd_doctor(args: Args) -> Result<i32> {
     args.finish()?;
     let loaded = Loaded::read();
-    let runs = |exe: &str| {
-        Command::new(exe).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    let on_path = |exe: &str| {
+        if exe.is_empty() {
+            return false;
+        }
+        let is_exec = |p: &Path| {
+            if !p.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        if exe.contains('/') {
+            return is_exec(Path::new(exe));
+        }
+        std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(exe))))
     };
     let word = |ok: bool| if ok { "ok" } else { "MISSING" };
-    let has_potrace = runs("potrace");
-    let apply_cmd = std::env::var("DAYPRESS_APPLY_CMD").unwrap_or(loaded.cfg.apply_cmd.clone());
-    let needs_awww = apply_cmd.split_whitespace().next() == Some("awww");
-    let has_awww = runs("awww");
+    let has_potrace = on_path("potrace");
+    let env_cmd = std::env::var("DAYPRESS_APPLY_CMD").ok().filter(|c| !c.trim().is_empty());
+    let linux_wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let backend = loaded.cfg.resolved_backend(env_cmd.as_deref(), linux_wayland);
+    let apply_cmd = env_cmd.unwrap_or(loaded.cfg.apply_cmd.clone());
+    let cmd_exe = apply_cmd.split_whitespace().next().unwrap_or_default().to_string();
+    let needs_cmd = backend == WallpaperBackend::Command;
+    let has_cmd = !cmd_exe.is_empty() && (cmd_exe == "true" || on_path(&cmd_exe));
+    let daemon_ok = wallpaper::daemon_alive();
     let has_fonts = render::has_fonts();
     let has_board = std::env::current_exe()
         .ok()
@@ -1049,8 +1090,25 @@ fn cmd_doctor(args: Args) -> Result<i32> {
         Some(a) => out!("almanac:    ok ({} plates)", a.plates.len()),
         None => out!("almanac:    FAIL"),
     }
-    out!("potrace:    {}", word(has_potrace));
-    out!("awww:       {}", if needs_awww { word(has_awww) } else { "not used by apply_cmd" });
+    out!(
+        "potrace:    {}",
+        if has_potrace { "ok" } else { "info: not installed (only needed for daypress trace)" }
+    );
+    match backend {
+        WallpaperBackend::Builtin | WallpaperBackend::Auto => {
+            out!(
+                "wallpaper:  {}",
+                if daemon_ok {
+                    "ok (builtin daemon running)"
+                } else {
+                    "MISSING (builtin daemon not running; run systemctl --user enable --now daypress.service)"
+                }
+            );
+        }
+        WallpaperBackend::Command => {
+            out!("wallpaper:  {} (apply_cmd: {cmd_exe})", word(has_cmd));
+        }
+    }
     out!("fonts:      {}", word(has_fonts));
     out!("board bin:  {}", word(has_board));
     if let Some(e) = &loaded.state.last_error {
@@ -1060,11 +1118,9 @@ fn cmd_doctor(args: Args) -> Result<i32> {
         out!("FAIL:       {e}");
     }
 
-    let healthy = loaded.errors.is_empty()
-        && loaded.state.last_error.is_none()
-        && has_potrace
-        && has_fonts
-        && (has_awww || !needs_awww);
+    let backend_ok = if needs_cmd { has_cmd } else { daemon_ok };
+    let healthy =
+        loaded.errors.is_empty() && loaded.state.last_error.is_none() && has_fonts && backend_ok;
     Ok(i32::from(!healthy))
 }
 
@@ -1097,6 +1153,7 @@ mod tests {
     fn help_names_every_subcommand() {
         for cmd in [
             "bar",
+            "daemon",
             "toggle",
             "show",
             "apply",

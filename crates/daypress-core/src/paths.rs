@@ -128,6 +128,14 @@ pub fn board_socket() -> PathBuf {
     runtime_dir().join("board.sock")
 }
 
+pub fn daemon_socket() -> PathBuf {
+    runtime_dir().join("daemon.sock")
+}
+
+pub fn daemon_lock() -> PathBuf {
+    runtime_dir().join("daemon.lock")
+}
+
 pub fn waybar_dir() -> PathBuf {
     config_home().join("waybar")
 }

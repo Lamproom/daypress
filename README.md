@@ -68,7 +68,7 @@ Its keys are the ones every drawer in the suite shares: `Tab`, `Shift+Tab` or `1
 The workspace has three crates:
 
 - **`crates/daypress-core`**: configuration (`config.toml`), XDG paths, 12-month botanical calendar (`Conifer`, `Fern`, `Fungi`, `Cactus`, `Berry`, `Leaf`), atomic JSON rotation state, OKLCH palette grader, `resvg` PNG/RGBA compositor, native de-matting SVG vector tracer (`trace.rs`), Waybar JSON formatter, and Waybar JSONC reader (where the bar and the lamp are).
-- **`crates/daypress`**: fast CLI (`apply`, `next`, `pin`, `ban`, `unban`, `pick`, `unpick`, `bias`, `theme`, `card`, `render`, `trace`, `status`, `list`, `calendar`, `stock-check`, `doctor`, `bar`, `toggle`, `show`).
+- **`crates/daypress`**: fast CLI and built-in Wayland wallpaper daemon (`daemon`, `apply`, `next`, `pin`, `ban`, `unban`, `pick`, `unpick`, `bias`, `theme`, `card`, `render`, `trace`, `status`, `list`, `calendar`, `stock-check`, `doctor`, `bar`, `toggle`, `show`).
 - **`crates/daypress-board`**: optional GTK4 + `gtk4-layer-shell` Wayland drawer in the look every drawer in the suite shares (bar-anchor's palette and base stylesheet), with headless Broadway screenshot support (with `gtk4-broadwayd :5` running: `GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 daypress-board --shot out.png`).
 
 ---
@@ -82,16 +82,20 @@ paru -Sy --pkgbuilds && paru -S lamproom-daypress-bin
 daypress doctor
 ```
 
-To build it instead, the runtime dependencies are `gtk4`, `gtk4-layer-shell`, `potrace`, `awww`, and a font for the species card (`ttf-liberation` is what it was drawn with; any installed font works).
+To build it instead, the runtime dependencies are `gtk4`, `gtk4-layer-shell`, and a font for the species card (`ttf-liberation` is what it was drawn with; any installed font works). `potrace` (only for `daypress trace`) and `awww` (only if using `backend = "command"`) are optional.
 
 ```bash
-sudo pacman -S --needed gtk4 gtk4-layer-shell potrace awww ttf-liberation
+sudo pacman -S --needed gtk4 gtk4-layer-shell ttf-liberation
 git clone https://github.com/Lamproom/daypress.git ~/Sites/daypress
 cd ~/Sites/daypress
 cargo build --release --locked
 install -Dm755 target/release/daypress target/release/daypress-board -t ~/.local/bin/
+mkdir -p ~/.config/systemd/user
+sed 's|^ExecStart=.*|ExecStart=%h/.local/bin/daypress daemon|' packaging/systemd/daypress.service \
+  > ~/.config/systemd/user/daypress.service
 mkdir -p ~/.local/share/daypress/plates
 install -Dm644 plates/* -t ~/.local/share/daypress/plates/
+systemctl --user enable --now daypress.service
 daypress doctor
 ```
 
@@ -102,7 +106,8 @@ Prebuilt Linux binaries for x86_64, with the plates, are on the [releases page](
 ## CLI Usage
 
 ```bash
-daypress apply                   # Resolve today's plate, render PNG, apply with awww
+daypress apply                   # Resolve today's plate, render PNG, apply via built-in daemon
+daypress daemon                  # Run the built-in Wayland wallpaper daemon (zwlr-layer-shell-v1)
 daypress apply --plate <id>      # Show this plate for the rest of today
 daypress apply --dry-run         # Only render, to the cache's dry-run.png
 daypress next                    # Swap immediately to the next in-season plate
@@ -141,13 +146,12 @@ Use `--toml` to print the traced `bg_hex` and `colors` ready to paste into `~/.l
 
 ## Waybar, Hyprland, and Switchyard Wiring
 
-### Hyprland (`autostart`)
+### Wallpaper daemon (`daypress.service`)
 
-Start `awww-daemon` cleanly and apply today's plate once:
+On Linux Wayland, Daypress runs its own lightweight `zwlr-layer-shell-v1` wallpaper daemon with smooth linear crossfades (started automatically by `daypress apply` if needed, or managed by systemd):
 
-```lua
-awww-daemon
-sleep 1 && daypress apply
+```bash
+systemctl --user enable --now daypress.service
 ```
 
 ### Waybar (`config.jsonc`)
@@ -165,7 +169,7 @@ sleep 1 && daypress apply
 
 ### Switchyard (`~/.config/switchyard/tasks.d/daypress.toml`)
 
-Daypress ships with zero background daemons. Rotation and stock monitoring belong to your scheduler:
+Rotation and stock monitoring belong to your scheduler, while `daypress.service` holds the background layer surface:
 
 ```toml
 [task.daypress-apply]
@@ -196,7 +200,8 @@ width = 2560
 height = 1440
 min_stock_days = 7
 cycle = "almanac" # or "annual"
-apply_cmd = "awww img {path} --transition-type fade --transition-duration 2"
+backend = "auto"        # auto (builtin daemon on Linux Wayland, else command), builtin, or command
+apply_cmd = "awww img {path} --transition-type fade --transition-duration 2" # used when backend = "command"
 # plates_dir = "~/plates"  # default: ~/.local/share/daypress/plates, then the
                            # package's /usr/share/daypress/plates
 
