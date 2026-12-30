@@ -9,7 +9,8 @@ out="$(realpath -m "${2:-$work/shots}")"
 mkdir -p "$out" "$work"/{config,state,run,cache}
 export DAYPRESS_CONFIG_DIR="$work/config" DAYPRESS_STATE_DIR="$work/state" \
   DAYPRESS_RUNTIME_DIR="$work/run" DAYPRESS_CACHE_DIR="$work/cache" \
-  DAYPRESS_PLATES_DIR="$root/plates" DAYPRESS_APPLY_CMD=true
+  DAYPRESS_PLATES_DIR="$root/plates" DAYPRESS_APPLY_CMD=true BAR_ANCHOR_STATE_DIR="$work/suite" \
+  BAR_ANCHOR_CONFIG="${SHOTS_BAR_CONFIG:-$work/bar-anchor.toml}"
 export GDK_BACKEND=broadway BROADWAY_DISPLAY=:19
 unset WAYLAND_DISPLAY DISPLAY
 gtk4-broadwayd :19 >"$work/broadwayd.log" 2>&1 &
@@ -17,7 +18,7 @@ broadway=$!
 trap 'kill "$broadway" 2>/dev/null || true; rm -rf "$work"' EXIT
 sleep 1
 
-"$bin/daypress" apply --date 2026-12-02
+"$bin/daypress" apply --plate amanita-muscaria
 for tab in today calendar catalog; do
   timeout 60 "$bin/daypress-board" --shot "$out/board-$tab.png" "$tab"
   test -s "$out/board-$tab.png"
