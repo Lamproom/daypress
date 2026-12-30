@@ -8,11 +8,12 @@ use async_channel::Sender;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
-use bar_anchor::widgets::{self, Again, Footer, Header, Notice, Status, Tabs, Tone, label};
+use bar_anchor::kit::{self, Emphasis, ellipsized, wrapped};
+use bar_anchor::widgets::{self, Again, Header, Notice, Status, Tabs, Tone, label};
 use chrono::{Datelike, Local, NaiveDate};
 use daypress_core::almanac::{Almanac, Category, Plate, month_theme};
-use daypress_core::config::Config;
-use daypress_core::lamp::{LEAF, Loaded, LoadedCache};
+use daypress_core::config::{Config, MIN_DRAWER_WIDTH};
+use daypress_core::lamp::{LEAF, Lamp, Loaded, LoadedCache, Moment};
 use daypress_core::oklch::ThemePreset;
 use daypress_core::paths;
 use daypress_core::state::{State, mm_dd_key};
@@ -30,8 +31,8 @@ const DRAWER_MAX_HEIGHT: f64 = 0.80;
 const DRAWER_GAP: f64 = 8.0;
 /// Plates on one catalog page.
 const PAGE: usize = 16;
-/// Previews kept; enough for the whole catalog in one theme.
-const TEXTURES_KEPT: usize = 128;
+/// Previews kept; enough for the whole catalog in one theme, some 60 KB each.
+const TEXTURES_KEPT: usize = 400;
 
 pub enum Msg {
     OtherDrawerOpened,
@@ -111,28 +112,19 @@ pub struct Board {
     textures: RefCell<HashMap<PreviewKey, gdk::MemoryTexture>>,
     picture_slots: RefCell<HashMap<PreviewKey, Vec<glib::WeakRef<gtk::Picture>>>>,
     shooting: Cell<bool>,
-}
-
-/// All of `text`, wrapped.
-fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
-    widgets::wrapped(text, classes, None)
+    /// What the last render drew from, so an echo of it is not drawn again.
+    drawn: RefCell<Option<(u64, NaiveDate, Lamp)>>,
 }
 
 fn error_card(title: &str, detail: &str) -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    card.add_css_class("card");
-    card.add_css_class("stop");
-    card.append(&label(title, &["key-tag"]));
+    let card = kit::card(Some(Status::Stop), Emphasis::Tint);
+    card.append(&kit::heading(title, None, Some(Status::Stop)));
     card.append(&wrapped(detail, &["species-meta"]));
     card
 }
 
-/// Text that may be cut short with an ellipsis rather than widen the drawer.
-fn ellipsized(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = label(text, classes);
-    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    l
-}
+/// The end cut from text too long for the drawer.
+const END: gtk::pango::EllipsizeMode = gtk::pango::EllipsizeMode::End;
 
 fn days_in_month(year: i32, month: u32) -> u32 {
     let next_m = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
@@ -172,8 +164,9 @@ impl Board {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&content));
 
-        let footer = Footer::new();
-        footer.set_hints(&HINTS);
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer.add_css_class("footer");
+        footer.append(&kit::footer_hints(&HINTS));
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.add_css_class("panel");
@@ -181,9 +174,9 @@ impl Board {
         panel.append(notice.widget());
         panel.append(tabs.widget());
         panel.append(&scroll);
-        panel.append(footer.widget());
+        panel.append(&footer);
 
-        let width = cfg.bar.drawer_width.max(404);
+        let width = cfg.bar.drawer_width.max(MIN_DRAWER_WIDTH);
         let defaults = Options::new("daypress", "Daypress");
         let drawer = Drawer::new(
             app,
@@ -227,6 +220,7 @@ impl Board {
             textures: RefCell::new(HashMap::new()),
             picture_slots: RefCell::new(HashMap::new()),
             shooting: Cell::new(false),
+            drawn: RefCell::new(None),
         });
         d.connect();
         d
@@ -287,7 +281,7 @@ impl Board {
             gdk::Key::n | gdk::Key::p | gdk::Key::f | gdk::Key::c if self.runner.busy() => {}
             gdk::Key::n => self.send_cli(["next"]),
             gdk::Key::p => self.send_cli(["pin"]),
-            gdk::Key::f => self.flag_by_key(),
+            gdk::Key::f => self.flag("Press f"),
             gdk::Key::c => self.toggle_card(),
             _ => return glib::Propagation::Proceed,
         }
@@ -306,8 +300,8 @@ impl Board {
     }
 
     /// Flagging swaps the wallpaper and takes the plate out of rotation, so the
-    /// key asks for itself twice.
-    fn flag_by_key(self: &Rc<Self>) {
+    /// key and the button both ask for themselves twice.
+    fn flag(self: &Rc<Self>, how: &str) {
         let today = Local::now().date_naive();
         let target = {
             let mut cache = self.loaded_cache.borrow_mut();
@@ -328,9 +322,9 @@ impl Board {
         let confirmed = self.flag_again.borrow_mut().press(&id, Instant::now());
         if confirmed {
             self.notice.end_flash();
-            self.send_cli(["ban", &id, "--reason", "flagged via board"]);
+            self.send_cli(["ban", &id, "--reason", "flagged in the drawer"]);
         } else {
-            self.show_notice(&format!("Press f again to flag {latin}"), Tone::Info);
+            self.show_notice(&format!("{how} again to flag {latin}"), Tone::Info);
         }
     }
 
@@ -377,9 +371,19 @@ impl Board {
             bar_anchor::look::set_font(cfg.theme_sync.font.as_deref());
         }
         *self.cfg.borrow_mut() = cfg;
-        if self.drawer.is_open() {
+        // The daemon and the file watch both report one command.
+        if self.drawer.is_open() && *self.drawn.borrow() != Some(self.what_to_draw()) {
             self.render();
         }
+    }
+
+    /// Everything [`Self::render`] draws that does not come from a click.
+    fn what_to_draw(&self) -> (u64, NaiveDate, Lamp) {
+        let mut cache = self.loaded_cache.borrow_mut();
+        let loaded = cache.read();
+        let now = Moment::now(&loaded.cfg);
+        let lamp = loaded.lamp(now);
+        (cache.generation(), now.today, lamp)
     }
 
     /// A passing line over the tabs: 4 s, or 8 s for what went wrong.
@@ -490,19 +494,19 @@ impl Board {
         pic
     }
 
-    fn update_header(&self, loaded: &Loaded, today: NaiveDate) {
+    fn update_header(&self, loaded: &Loaded, today: NaiveDate, lamp: &Lamp) {
         let Loaded { cfg, state, .. } = loaded;
         let alm = loaded.almanac.as_ref();
-        let lamp_data = loaded.lamp(today);
-        let (tone, chip) = match lamp_data.class.as_str() {
+        let (tone, chip) = match lamp.class.as_str() {
             "pinned" => (Status::Caution, "pinned"),
             "low" => (Status::Caution, "low stock"),
+            "stale" => (Status::Burn, "stale"),
             "error" => (Status::Stop, "error"),
             _ => (Status::Go, "active"),
         };
         self.header.set_tone(tone, chip);
 
-        let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
+        let theme_name = &state.theme_name(cfg);
         if !loaded.errors.is_empty() {
             self.header.set_sub("Setup needs attention");
         } else if let Some(a) = alm
@@ -520,17 +524,19 @@ impl Board {
         self.picture_slots.borrow_mut().clear();
         self.raster.cancel_queued();
 
+        let drawn = self.what_to_draw();
+        let (today, lamp) = (drawn.1, drawn.2.clone());
+        *self.drawn.borrow_mut() = Some(drawn);
         let mut cache = self.loaded_cache.borrow_mut();
         let loaded = cache.read();
-        let today = Local::now().date_naive();
 
-        self.update_header(loaded, today);
+        self.update_header(loaded, today, &lamp);
         let cur_tab = self.tab.get();
         self.tabs.select(cur_tab);
 
         widgets::clear(&self.content);
         let Loaded { cfg, state, almanac, errors, .. } = loaded;
-        let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
+        let theme_name = &state.theme_name(cfg);
         let sig = (
             theme_name.to_string(),
             (cfg.nord_embrace.to_bits(), cfg.show_matte, cfg.custom_bg.clone()),
@@ -544,6 +550,14 @@ impl Board {
         }
         if let Some(e) = &state.last_error {
             self.content.append(&error_card("LAST APPLY FAILED", e));
+        } else if errors.is_empty() && matches!(lamp.class.as_str(), "error" | "stale") {
+            let (title, detail) = lamp.tooltip.split_once('\n').unwrap_or((&lamp.tooltip, ""));
+            self.content.append(&error_card(&title.to_uppercase(), detail));
+        }
+        for w in &cfg.warnings {
+            let card = kit::card(Some(Status::Caution), Emphasis::Outline);
+            card.append(&wrapped(&format!("config.toml: {w}"), &["species-meta"]));
+            self.content.append(&card);
         }
         // Defaults standing in for a file that can't be read would only
         // mislead, and every command would refuse it too.
@@ -560,11 +574,10 @@ impl Board {
     }
 
     fn render_today(self: &Rc<Self>, alm: &Almanac, state: &State, cfg: &Config, today: NaiveDate) {
-        let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
+        let theme_name = &state.theme_name(cfg);
         let show_card = state.show_card_override.unwrap_or(cfg.show_card);
         let Some(plate) = resolve_active_plate(alm, state, cfg, today) else {
-            let c = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            c.add_css_class("card");
+            let c = kit::card(None, Emphasis::Quiet);
             c.append(&wrapped("Almanac has no active unflagged plates.", &["dim"]));
             self.content.append(&c);
             return;
@@ -584,25 +597,27 @@ impl Board {
         self.content.append(&frame);
 
         // Specimen metadata card
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        card.add_css_class("card");
+        let card = kit::card(None, Emphasis::Quiet);
 
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let titles = gtk::Box::new(gtk::Orientation::Vertical, 1);
         titles.set_hexpand(true);
-        titles.append(&ellipsized(&plate.latin, &["species-latin"]));
+        titles.append(&ellipsized(&plate.latin, &["species-latin"], END));
         titles.append(&ellipsized(
             &format!("{} - {}", plate.common, plate.family),
             &["species-common"],
+            END,
         ));
         let flagged = state.flagged.get(&plate.id);
         if let Some(reason) = flagged {
-            titles.append(&ellipsized(&format!("Flagged: {reason}"), &["flag-note"]));
+            titles.append(&ellipsized(&format!("Flagged: {reason}"), &["flag-note"], END));
         }
         top.append(&titles);
 
+        // The kit's badge is text only; this one leads with its icon.
         let badge = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        badge.add_css_class("badge");
+        badge.add_css_class("k-badge");
+        badge.add_css_class("k-plain");
         badge.set_valign(gtk::Align::Start);
         badge.append(&icons::category_icon(plate.category, 13));
         badge.append(&label(plate.category.label(), &[]));
@@ -669,7 +684,7 @@ impl Board {
                 if is_flagged {
                     d.send_cli(["unban", &pid]);
                 } else {
-                    d.send_cli(["ban", &pid, "--reason", "flagged from drawer"]);
+                    d.flag("Click Flag");
                 }
             }
         });
@@ -787,7 +802,8 @@ impl Board {
             box_d.append(&num);
 
             if let Some(p) = slot_plate {
-                let dot = icons::category_dot(p.category, slot_flagged);
+                let dot = icons::category_icon(p.category, 10);
+                dot.set_halign(gtk::Align::Center);
                 let note = if slot_flagged { ", flagged" } else { "" };
                 btn.set_tooltip_text(Some(&format!("{}: {} ({}){note}", mm_dd, p.latin, p.common)));
                 if slot_flagged {
@@ -819,10 +835,11 @@ impl Board {
         let sel_date = NaiveDate::from_ymd_opt(year, sel_m, day).unwrap_or(today);
         let resolved = state.assigned(alm, sel_date).map(|c| c.plate);
 
-        let detail = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        detail.add_css_class("card");
+        let detail = kit::card(None, Emphasis::Quiet);
+        detail.set_orientation(gtk::Orientation::Horizontal);
+        detail.set_spacing(10);
         if let Some(p) = resolved {
-            let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
+            let theme_name = &state.theme_name(cfg);
             let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
             frame.add_css_class("preview-frame");
             frame.append(&self.preview_picture(alm, p, theme_name, cfg, false, (144, 132, 74)));
@@ -834,8 +851,8 @@ impl Board {
                 &["key-tag"],
             ));
             let flagged = state.is_flagged(&p.id);
-            info.append(&ellipsized(&p.latin, &["species-common"]));
-            info.append(&ellipsized(&p.common, &["species-meta"]));
+            info.append(&ellipsized(&p.latin, &["species-common"], END));
+            info.append(&ellipsized(&p.common, &["species-meta"], END));
             if flagged {
                 info.append(&label("Flagged: skipped on its day", &["flag-note"]));
             }
@@ -882,7 +899,7 @@ impl Board {
     }
 
     fn render_catalog(self: &Rc<Self>, alm: &Almanac, state: &State, cfg: &Config) {
-        self.content.append(&label("REPRESENTATION BIAS", &["section"]));
+        self.content.append(&label("CATEGORIES SHOWN", &["section"]));
         let bias_grid = gtk::Grid::new();
         bias_grid.set_column_spacing(6);
         bias_grid.set_row_spacing(6);
@@ -898,17 +915,21 @@ impl Board {
             name.set_hexpand(true);
             row.append(&name);
 
-            let cur_w = state.weight(cat);
-            for wt in [0u8, 1, 2] {
-                let b = gtk::Button::with_label(&format!("{wt}x"));
+            // Every day has its plate, so a weight can only leave a category
+            // out; `daypress bias <cat> 2` is for almanacs with open days.
+            let on = state.weight(cat) > 0;
+            for (text, wt, set) in [("Off", 0u8, !on), ("On", 1, on)] {
+                let b = gtk::Button::with_label(text);
                 b.add_css_class("bias-seg");
                 b.set_focus_on_click(false);
-                if cur_w == wt {
+                if set {
                     b.add_css_class("active");
                 }
                 let w = Rc::downgrade(self);
                 b.connect_clicked(move |_| {
-                    if let Some(d) = w.upgrade() {
+                    if let Some(d) = w.upgrade()
+                        && !set
+                    {
                         d.send_cli(["bias", cat.slug(), &wt.to_string()]);
                     }
                 });
@@ -952,7 +973,7 @@ impl Board {
         self.content.append(&fwrap);
 
         // Catalog grid (2 columns)
-        let theme_name = state.theme_override.as_deref().unwrap_or(&cfg.theme);
+        let theme_name = &state.theme_name(cfg);
         let filtered: Vec<&Plate> = alm
             .plates
             .iter()
@@ -1021,8 +1042,7 @@ impl Board {
 
             let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
             card.append(&self.preview_picture(alm, plate, theme_name, cfg, false, (160, 156, 88)));
-            let title = label(&plate.latin, &["species-common"]);
-            title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let title = ellipsized(&plate.latin, &["species-common"], END);
             title.set_max_width_chars(18);
             card.append(&title);
 

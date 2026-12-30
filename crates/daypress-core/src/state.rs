@@ -1,14 +1,15 @@
 //! Persistent rotation state, seasonal resolution, and stock alerts.
 
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use crate::almanac::{Almanac, Category, Plate};
-use crate::config::CycleMode;
+use crate::config::{Config, CycleMode};
 use crate::fsutil::{FileLock, write_atomic};
+use crate::oklch::ThemePreset;
 use crate::paths;
 
 /// How many dated swaps to remember.
@@ -79,6 +80,10 @@ pub fn yyyy_mm_dd(date: NaiveDate) -> String {
     format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
 }
 
+/// `next` leaves alone the plates due in this many days, so a swap does not
+/// use up tomorrow's.
+const NEXT_SKIPS_DAYS: u64 = 7;
+
 /// The first of `pool` after `cur`, wrapping around (`cur` itself excluded).
 fn after<'a>(pool: &[&'a Plate], cur: Option<&str>) -> Option<&'a Plate> {
     let start = cur.and_then(|id| pool.iter().position(|p| p.id == id)).map_or(0, |i| i + 1);
@@ -141,6 +146,32 @@ impl State {
 
     fn seen_set(&self) -> HashSet<&str> {
         self.seen.iter().map(String::as_str).collect()
+    }
+
+    /// The theme plates are drawn in now, by its own name (`lamproom` resolved).
+    pub fn theme_name(&self, cfg: &Config) -> String {
+        let raw = self.theme_override.as_deref().unwrap_or(&cfg.theme);
+        ThemePreset::parse(raw, cfg.custom_bg.as_deref())
+            .map_or_else(|_| raw.to_string(), |t| t.name())
+    }
+
+    /// The day the desktop's plate is from, when it should have changed since:
+    /// two days on, or from midday (`late`) the day after. A pin holds.
+    pub fn stale_since(&self, today: NaiveDate, late: bool) -> Option<NaiveDate> {
+        let shown: NaiveDate = self.current_date.as_deref()?.parse().ok()?;
+        let behind = (today - shown).num_days();
+        (self.pinned_plate.is_none() && (behind >= 2 || (behind == 1 && late))).then_some(shown)
+    }
+
+    /// Plates left to show: usable ones that are unseen, or that have a day of
+    /// their own and so return every year.
+    pub fn stock(&self, almanac: &Almanac) -> usize {
+        let seen = self.seen_set();
+        almanac
+            .plates
+            .iter()
+            .filter(|p| self.usable(p) && (p.day_slot.is_some() || !seen.contains(p.id.as_str())))
+            .count()
     }
 
     /// Unseen plates that could still be picked.
@@ -268,6 +299,7 @@ impl State {
 
     /// The plate to swap to from the current one: the month's unseen plates,
     /// then the rest of the month in turn, then the same over the almanac.
+    /// Plates due in the next days come only when nothing else is left.
     pub fn next_plate(&self, almanac: &Almanac, date: NaiveDate) -> Option<String> {
         let cur = self.current_plate.as_deref();
         let seen = self.seen_set();
@@ -279,16 +311,27 @@ impl State {
                 pool.iter().copied().filter(|p| keep(p) || Some(p.id.as_str()) == cur).collect();
             after(&kept, cur).map(|p| p.id.clone())
         };
+        let soon: HashSet<&str> = (1..=NEXT_SKIPS_DAYS)
+            .filter_map(|n| date.checked_add_days(Days::new(n)))
+            .filter_map(|day| self.assigned(almanac, day))
+            .map(|c| c.plate.id.as_str())
+            .collect();
+        let free = |p: &Plate| self.usable(p) && !soon.contains(p.id.as_str());
+        let fresh = |p: &Plate| free(p) && !seen.contains(p.id.as_str());
         let usable = |p: &Plate| self.usable(p);
         let unseen = |p: &Plate| self.usable(p) && !seen.contains(p.id.as_str());
-        first(&month, &unseen)
+        first(&month, &fresh)
+            .or_else(|| first(&month, &free))
+            .or_else(|| first(&all, &fresh))
+            .or_else(|| first(&all, &free))
+            .or_else(|| first(&month, &unseen))
             .or_else(|| first(&month, &usable))
             .or_else(|| first(&all, &unseen))
             .or_else(|| first(&all, &usable))
             .or_else(|| first(&all, &|p| !self.is_flagged(&p.id)))
     }
 
-    /// Validate whether at least `min_days` of plates remain: unseen ones, or
+    /// Validate whether at least `min_days` of plates remain: [`Self::stock`], or
     /// in an annual cycle, which repeats, any usable ones.
     pub fn stock_check(
         &self,
@@ -301,7 +344,7 @@ impl State {
             return Err("no usable plates: every one is flagged or its category is at 0x".into());
         }
         let (left, kind) = match cycle {
-            CycleMode::Almanac => (self.unseen_count(almanac), "unseen"),
+            CycleMode::Almanac => (self.stock(almanac), "ready"),
             CycleMode::Annual => (usable, "usable"),
         };
         if left < min_days {
@@ -395,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn next_changes_nothing_and_walks_every_plate() {
+    fn next_changes_nothing_and_walks_the_free_plates() {
         let (_dir, alm) = trio();
         let d = day(2026, 12, 2);
         let mut st = State::default();
@@ -409,7 +452,27 @@ mod tests {
             st.record_applied(&id, d);
             shown.push(id);
         }
-        assert_eq!(shown, ["a", "b", "c", "a", "b", "c"]);
+        assert_eq!(shown, ["a", "b", "a", "b", "a", "b"], "c is tomorrow's");
+        // With nothing else left, tomorrow's plate beats none.
+        st.flagged.insert("a".into(), "bad".into());
+        assert_eq!(st.next_plate(&alm, d).unwrap(), "c");
+    }
+
+    #[test]
+    fn next_does_not_use_up_tomorrows_plate() {
+        let plates: Vec<_> = (1..=31)
+            .map(|n| plate(&format!("p{n}"), n, Category::Fern, Some(&format!("12-{n:02}"))))
+            .collect();
+        let (_dir, alm) = load(&plates);
+        let today = day(2026, 12, 2);
+        let mut st = State::default();
+        st.record_applied("p2", today);
+        let id = st.next_plate(&alm, today).unwrap();
+        st.record_swap(&id, today);
+        st.record_applied(&id, today);
+        for n in 1..=NEXT_SKIPS_DAYS {
+            assert_ne!(pick(&st, &alm, today + Days::new(n)), id, "{n} days on");
+        }
     }
 
     #[test]
@@ -442,8 +505,18 @@ mod tests {
     }
 
     #[test]
-    fn an_annual_cycle_never_runs_out() {
+    fn plates_run_out_only_without_a_day_of_their_own() {
         let (_dir, alm) = trio();
+        let mut st = State::default();
+        for id in ["a", "b", "c"] {
+            st.record_applied(id, day(2026, 12, 3));
+        }
+        assert!(st.stock_check(&alm, 3, CycleMode::Almanac).is_ok(), "each returns next year");
+        let (_dir, alm) = load(&[
+            plate("a", 1, Category::Conifer, None),
+            plate("b", 2, Category::Fern, None),
+            plate("c", 3, Category::Fungi, None),
+        ]);
         let mut st = State::default();
         for id in ["a", "b", "c"] {
             st.record_applied(id, day(2026, 12, 3));

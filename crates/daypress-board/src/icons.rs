@@ -1,37 +1,9 @@
-//! Vector botanical category silhouettes drawn directly with Cairo, in the
-//! color the stylesheet gives each category.
+//! Vector botanical category silhouettes drawn directly with Cairo, all
+//! in one quiet color: the shape tells the categories apart, and the signal
+//! colors stay free to mean something.
 
 use daypress_core::almanac::Category;
 use gtk::prelude::*;
-
-/// The CSS class that colors a category (`cat-fern`).
-pub fn category_class(cat: Category) -> String {
-    format!("cat-{}", cat.slug())
-}
-
-/// A calendar day's dot in its plate's category color: filled, or a ring
-/// when the plate is flagged.
-pub fn category_dot(cat: Category, hollow: bool) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(7);
-    area.set_content_height(7);
-    area.set_halign(gtk::Align::Center);
-    area.add_css_class(&category_class(cat));
-    area.set_draw_func(move |area, cr, w, h| {
-        let c = area.color();
-        cr.set_source_rgb(c.red() as f64, c.green() as f64, c.blue() as f64);
-        let r = (w.min(h) as f64) / 2.0;
-        if hollow {
-            cr.set_line_width(1.2);
-            cr.arc(w as f64 / 2.0, h as f64 / 2.0, r - 0.6, 0.0, std::f64::consts::TAU);
-            cr.stroke().ok();
-        } else {
-            cr.arc(w as f64 / 2.0, h as f64 / 2.0, r, 0.0, std::f64::consts::TAU);
-            cr.fill().ok();
-        }
-    });
-    area
-}
 
 /// Draw a clean miniature botanical silhouette on a `DrawingArea` at `size` px square.
 pub fn category_icon(cat: Category, size: i32) -> gtk::DrawingArea {
@@ -39,7 +11,7 @@ pub fn category_icon(cat: Category, size: i32) -> gtk::DrawingArea {
     area.set_content_width(size);
     area.set_content_height(size);
     area.set_tooltip_text(Some(cat.label()));
-    area.add_css_class(&category_class(cat));
+    area.add_css_class("cat-icon");
     area.set_draw_func(move |area, cr, w, h| {
         let side = (w.min(h) as f64).max(1.0);
         let dx = (w as f64 - side) * 0.5;

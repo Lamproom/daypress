@@ -4,6 +4,7 @@
 
 pub mod almanac;
 pub mod config;
+pub mod desk;
 pub mod fsutil;
 pub mod lamp;
 pub mod oklch;

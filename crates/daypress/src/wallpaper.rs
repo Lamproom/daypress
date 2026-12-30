@@ -14,6 +14,19 @@ use std::time::Duration;
 /// Default crossfade duration in milliseconds.
 pub const DEFAULT_FADE_MS: u64 = 2000;
 
+/// The exit code of a daemon that found another one running (EX_TEMPFAIL).
+/// `packaging/systemd/daypress.service` names it in `RestartPreventExitStatus`.
+pub const ALREADY_RUNNING: i32 = 75;
+
+/// The least time between two frames of a fade on a `w` x `h` output. Every
+/// frame blends the whole output on one thread, so one larger than 1440p gets
+/// half the frames rather than uneven ones.
+#[cfg(any(target_os = "linux", test))]
+fn frame_interval(w: u32, h: u32) -> Duration {
+    let large = u64::from(w) * u64::from(h) > 2560 * 1440;
+    Duration::from_millis(if large { 30 } else { 13 })
+}
+
 /// Scale-cover `src` RGBA pixels into a `dst_w x dst_h` XRGB8888 (little-endian BGRX) buffer.
 #[cfg(any(target_os = "linux", test))]
 pub fn scale_cover_bgrx(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
@@ -136,20 +149,76 @@ pub fn daemon_alive() -> bool {
         .is_ok_and(|v| v["ok"].as_bool() == Some(true))
 }
 
+/// What the daemon says it has on the desktop: the stamp of the last image it
+/// was given. `None` without a daemon, or from one too old to say.
+pub fn shown_stamp() -> Option<String> {
+    let status = request(&json!({ "cmd": "status" }), Duration::from_secs(2)).ok()?;
+    status["stamp"].as_str().map(str::to_owned)
+}
+
+/// A connection the daemon keeps open for as long as it lives, so its end is
+/// an event rather than something to poll for. `None` without a daemon, or
+/// from one too old to know the request.
+#[cfg(target_os = "linux")]
+pub fn watch_daemon() -> Option<UnixStream> {
+    let mut sock = UnixStream::connect(paths::daemon_socket()).ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    sock.write_all(b"{\"cmd\":\"watch\"}\n").ok()?;
+    let mut reply = String::new();
+    BufReader::new(&sock).read_line(&mut reply).ok()?;
+    let reply: Value = serde_json::from_str(&reply).ok()?;
+    (reply["ok"].as_bool() == Some(true)).then_some(sock)
+}
+
+fn systemctl(args: &[&str]) -> bool {
+    Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Replace the running daemon, through its unit when systemd runs it.
+pub fn restart_daemon() -> Result<()> {
+    if !paths::is_isolated() && systemctl(&["is-active", "--quiet", "daypress.service"]) {
+        if !systemctl(&["restart", "daypress.service"]) {
+            return Err(anyhow!("systemctl --user restart daypress.service failed"));
+        }
+        return wait_for_daemon();
+    }
+    if daemon_alive() {
+        let _ = request(&json!({ "cmd": "quit" }), Duration::from_secs(3));
+        let gone = (0..60).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !daypress_core::desk::daemon_listening()
+        });
+        if !gone {
+            return Err(anyhow!("the running daemon did not quit"));
+        }
+    }
+    ensure_daemon()
+}
+
+fn wait_for_daemon() -> Result<()> {
+    for _ in 0..60 {
+        if daemon_alive() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(anyhow!("daypress daemon did not answer on {}", paths::daemon_socket().display()))
+}
+
 /// Start `daypress daemon` when not running (preferring `daypress.service`
 /// outside isolated test runs), and wait until its socket answers.
 pub fn ensure_daemon() -> Result<()> {
     if daemon_alive() {
         return Ok(());
     }
-    let started_unit = !paths::is_isolated()
-        && Command::new("systemctl")
-            .args(["--user", "start", "daypress.service"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+    let started_unit = !paths::is_isolated() && systemctl(&["start", "daypress.service"]);
     if !started_unit {
         use std::os::unix::process::CommandExt;
         let exe = std::env::current_exe().unwrap_or_else(|_| "daypress".into());
@@ -195,23 +264,19 @@ pub fn ensure_daemon() -> Result<()> {
                 .context("spawning daypress daemon")?;
         }
     }
-    for _ in 0..60 {
-        if daemon_alive() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Err(anyhow!("daypress daemon did not answer on {}", paths::daemon_socket().display()))
+    wait_for_daemon()
 }
 
-/// Apply `png_path` via the built-in daemon, starting it if needed.
-pub fn apply_via_daemon(png_path: &Path, duration_ms: u64) -> Result<()> {
+/// Apply `png_path` via the built-in daemon, starting it if needed. `stamp`
+/// says what the image was drawn from, for [`shown_stamp`].
+pub fn apply_via_daemon(png_path: &Path, duration_ms: u64, stamp: &str) -> Result<()> {
     ensure_daemon()?;
     let reply = request(
         &json!({
             "cmd": "apply",
             "path": png_path.to_string_lossy(),
             "duration_ms": duration_ms,
+            "stamp": stamp,
         }),
         Duration::from_secs(15),
     )?;
@@ -235,7 +300,7 @@ pub fn run_daemon() -> Result<i32> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{blend_bgrx, scale_cover_bgrx, smoothstep};
+    use super::{blend_bgrx, frame_interval, scale_cover_bgrx, smoothstep};
     use anyhow::{Context, Result, anyhow};
     use daypress_core::fsutil::FileLock;
     use daypress_core::paths;
@@ -275,9 +340,18 @@ mod linux {
     };
 
     enum Cmd {
-        Apply { path: PathBuf, duration_ms: u64, reply: std::sync::mpsc::Sender<Result<()>> },
-        Status { reply: std::sync::mpsc::Sender<Value> },
-        Quit { reply: std::sync::mpsc::Sender<()> },
+        Apply {
+            path: PathBuf,
+            stamp: String,
+            duration_ms: u64,
+            reply: std::sync::mpsc::Sender<Result<()>>,
+        },
+        Status {
+            reply: std::sync::mpsc::Sender<Value>,
+        },
+        Quit {
+            reply: std::sync::mpsc::Sender<()>,
+        },
     }
 
     struct OutputSurface {
@@ -294,6 +368,7 @@ mod linux {
         frame_pending: bool,
         needs_draw: bool,
         last_path: Option<PathBuf>,
+        last_frame: Option<Instant>,
     }
 
     impl OutputSurface {
@@ -343,6 +418,23 @@ mod linux {
             }
             self.last_path = Some(path.to_path_buf());
             self.needs_draw = true;
+        }
+
+        /// Whether a fade's next frame is not due yet.
+        fn too_soon(&self, now: Instant) -> bool {
+            let (w, h) = self.phys_size();
+            self.fade_start.is_some()
+                && self
+                    .last_frame
+                    .is_some_and(|t| now.saturating_duration_since(t) < frame_interval(w, h))
+        }
+
+        /// Ask for the next frame without drawing this one.
+        fn skip_frame(&mut self, qh: &QueueHandle<App>) {
+            let surface = self.layer.wl_surface();
+            surface.frame(qh, FrameCallbackData(surface.clone()));
+            self.frame_pending = true;
+            surface.commit();
         }
 
         fn draw(&mut self, shm: &Shm, qh: &QueueHandle<App>, now: Instant) -> Result<()> {
@@ -400,6 +492,7 @@ mod linux {
                 self.frame_pending = false;
             }
             self.needs_draw = false;
+            self.last_frame = Some(now);
             surface.commit();
             Ok(())
         }
@@ -412,7 +505,13 @@ mod linux {
         layer_shell: LayerShell,
         shm: Shm,
         outs: Vec<OutputSurface>,
-        current_image: Option<(PathBuf, Arc<RgbaImage>)>,
+        /// The image on the desktop, and what it was drawn from.
+        current_path: Option<PathBuf>,
+        stamp: String,
+        /// The image decoded, only while an output still needs it scaled.
+        decoded: Option<Arc<RgbaImage>>,
+        /// Whether pixels were allocated since the last [`App::tidy`].
+        untidy: bool,
         should_quit: bool,
     }
 
@@ -454,6 +553,7 @@ mod linux {
                 frame_pending: false,
                 needs_draw: false,
                 last_path: None,
+                last_frame: None,
             });
         }
 
@@ -464,15 +564,16 @@ mod linux {
         fn apply_image(
             &mut self,
             path: PathBuf,
+            stamp: String,
             duration: Duration,
             qh: &QueueHandle<Self>,
         ) -> Result<()> {
-            let decoded = image::open(&path)
-                .with_context(|| format!("decoding {}", path.display()))?
-                .into_rgba8();
-            let img = Arc::new(decoded);
+            let img = decode(&path)?;
             let now = Instant::now();
-            self.current_image = Some((path.clone(), img.clone()));
+            self.current_path = Some(path.clone());
+            self.stamp = stamp;
+            self.decoded = Some(img.clone());
+            self.untidy = true;
             for out in &mut self.outs {
                 out.set_image(&img, &path, duration, now);
                 if out.configured && !out.frame_pending {
@@ -481,6 +582,57 @@ mod linux {
             }
             Ok(())
         }
+
+        /// The image on the desktop, decoded again when it was let go.
+        fn current_image(&mut self) -> Option<(PathBuf, Arc<RgbaImage>)> {
+            let path = self.current_path.clone()?;
+            if self.decoded.is_none() {
+                match decode(&path) {
+                    Ok(img) => self.decoded = Some(img),
+                    Err(e) => {
+                        eprintln!("daypress daemon: {e:#}");
+                        return None;
+                    }
+                }
+            }
+            self.untidy = true;
+            self.decoded.clone().map(|img| (path, img))
+        }
+
+        /// Scale the image to an output whose size changed, without a fade.
+        fn refit(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+            let Some((path, img)) = self.current_image() else { return };
+            let now = Instant::now();
+            let out = &mut self.outs[idx];
+            out.set_image(&img, &path, Duration::ZERO, now);
+            if out.configured && !out.frame_pending {
+                let _ = out.draw(&self.shm, qh, now);
+            }
+        }
+
+        /// Once every output shows the image, let the decoded copy go and give
+        /// the freed frames back: glibc would keep them for the next fade,
+        /// which is a day away.
+        fn tidy(&mut self) {
+            let busy = |o: &OutputSurface| {
+                !o.configured || o.curr_scaled.is_none() || o.fade_start.is_some()
+            };
+            if !self.untidy || self.outs.iter().any(busy) {
+                return;
+            }
+            self.untidy = false;
+            self.decoded = None;
+            #[cfg(target_env = "gnu")]
+            // SAFETY: malloc_trim only returns free heap memory to the system.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+    }
+
+    fn decode(path: &Path) -> Result<Arc<RgbaImage>> {
+        let img = image::open(path).with_context(|| format!("decoding {}", path.display()))?;
+        Ok(Arc::new(img.into_rgba8()))
     }
 
     impl CompositorHandler for App {
@@ -491,20 +643,15 @@ mod linux {
             surface: &wl_surface::WlSurface,
             new_factor: i32,
         ) {
-            let Some(out) = self.outs.iter_mut().find(|o| o.layer.wl_surface() == surface) else {
+            let Some(idx) = self.outs.iter().position(|o| o.layer.wl_surface() == surface) else {
                 return;
             };
+            let out = &mut self.outs[idx];
             let s = new_factor.max(1);
             if out.scale != s {
                 out.scale = s;
                 out.pool = None;
-                if let Some((path, img)) = &self.current_image {
-                    let now = Instant::now();
-                    out.set_image(img, path, Duration::ZERO, now);
-                    if out.configured && !out.frame_pending {
-                        let _ = out.draw(&self.shm, qh, now);
-                    }
-                }
+                self.refit(idx, qh);
             }
         }
 
@@ -528,8 +675,11 @@ mod linux {
                 return;
             };
             out.frame_pending = false;
-            if out.fade_start.is_some() || out.needs_draw {
-                let _ = out.draw(&self.shm, qh, Instant::now());
+            let now = Instant::now();
+            if out.too_soon(now) {
+                out.skip_frame(qh);
+            } else if out.fade_start.is_some() || out.needs_draw {
+                let _ = out.draw(&self.shm, qh, now);
             }
         }
 
@@ -573,22 +723,16 @@ mod linux {
             output: wl_output::WlOutput,
         ) {
             let info = self.outputs_state.info(&output);
-            let Some(out) = self.outs.iter_mut().find(|o| o.output == output) else {
+            let Some(idx) = self.outs.iter().position(|o| o.output == output) else {
                 return;
             };
             if let Some(i) = info {
+                let out = &mut self.outs[idx];
                 let new_scale = i.scale_factor.max(1);
-                let changed = new_scale != out.scale;
-                out.scale = new_scale;
-                if changed {
+                if new_scale != out.scale {
+                    out.scale = new_scale;
                     out.pool = None;
-                    if let Some((path, img)) = &self.current_image {
-                        let now = Instant::now();
-                        out.set_image(img, path, Duration::ZERO, now);
-                        if out.configured && !out.frame_pending {
-                            let _ = out.draw(&self.shm, qh, now);
-                        }
-                    }
+                    self.refit(idx, qh);
                 }
             }
         }
@@ -616,9 +760,10 @@ mod linux {
             configure: LayerSurfaceConfigure,
             _: u32,
         ) {
-            let Some(out) = self.outs.iter_mut().find(|o| &o.layer == layer) else {
+            let Some(idx) = self.outs.iter().position(|o| &o.layer == layer) else {
                 return;
             };
+            let out = &mut self.outs[idx];
             let (w, h) = configure.new_size;
             let resized = w > 0 && h > 0 && (w, h) != out.logical;
             if w > 0 && h > 0 {
@@ -628,17 +773,10 @@ mod linux {
                 out.pool = None;
             }
             out.configured = true;
-            if let Some((path, img)) = &self.current_image {
-                let now = Instant::now();
-                if resized
-                    || out.curr_scaled.is_none()
-                    || out.last_path.as_deref() != Some(path.as_path())
-                {
-                    out.set_image(img, path, Duration::ZERO, now);
-                }
-                if !out.frame_pending {
-                    let _ = out.draw(&self.shm, qh, now);
-                }
+            if resized || out.curr_scaled.is_none() || out.last_path != self.current_path {
+                self.refit(idx, qh);
+            } else if !out.frame_pending {
+                let _ = out.draw(&self.shm, qh, Instant::now());
             }
         }
     }
@@ -702,6 +840,13 @@ mod linux {
         };
         let reply = match parsed["cmd"].as_str() {
             Some("ping") => json!({ "ok": true }),
+            Some("watch") => {
+                // Held open until the client leaves or this process ends.
+                let _ = writeln!(stream, "{}", json!({ "ok": true }));
+                let _ = stream.set_read_timeout(None);
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                return;
+            }
             Some("status") => {
                 let (rtx, rrx) = std::sync::mpsc::channel();
                 if tx.send(Cmd::Status { reply: rtx }).is_ok() {
@@ -717,8 +862,9 @@ mod linux {
                     return;
                 };
                 let duration_ms = parsed["duration_ms"].as_u64().unwrap_or(super::DEFAULT_FADE_MS);
+                let stamp = parsed["stamp"].as_str().unwrap_or_default().to_string();
                 let (rtx, rrx) = std::sync::mpsc::channel();
-                if tx.send(Cmd::Apply { path, duration_ms, reply: rtx }).is_ok() {
+                if tx.send(Cmd::Apply { path, stamp, duration_ms, reply: rtx }).is_ok() {
                     match rrx.recv_timeout(Duration::from_secs(15)) {
                         Ok(Ok(())) => json!({ "ok": true }),
                         Ok(Err(e)) => json!({ "ok": false, "error": format!("{e:#}") }),
@@ -742,7 +888,10 @@ mod linux {
     pub fn run() -> Result<i32> {
         let _lock = match FileLock::try_acquire(&paths::daemon_lock()) {
             Ok(Some(lock)) => lock,
-            Ok(None) => return Ok(0),
+            Ok(None) => {
+                eprintln!("daypress daemon: another one is already running");
+                return Ok(super::ALREADY_RUNNING);
+            }
             Err(e) => return Err(e),
         };
         let sock_path = paths::daemon_socket();
@@ -765,7 +914,10 @@ mod linux {
             layer_shell,
             shm,
             outs: Vec::new(),
-            current_image: None,
+            current_path: None,
+            stamp: String::new(),
+            decoded: None,
+            untidy: false,
             should_quit: false,
         };
 
@@ -775,8 +927,9 @@ mod linux {
         }
 
         let last_png = paths::last_render_png();
+        let last_stamp = std::fs::read_to_string(paths::last_render_stamp()).unwrap_or_default();
         if last_png.is_file()
-            && let Err(e) = app.apply_image(last_png, Duration::ZERO, &qh)
+            && let Err(e) = app.apply_image(last_png, last_stamp, Duration::ZERO, &qh)
         {
             eprintln!("daypress daemon: initial image failed: {e:#}");
         }
@@ -793,9 +946,10 @@ mod linux {
             .insert_source(rx, move |event, _, state| {
                 if let ChannelEvent::Msg(cmd) = event {
                     match cmd {
-                        Cmd::Apply { path, duration_ms, reply } => {
+                        Cmd::Apply { path, stamp, duration_ms, reply } => {
                             let res = state.apply_image(
                                 path,
+                                stamp,
                                 Duration::from_millis(duration_ms.min(10_000)),
                                 &qh,
                             );
@@ -818,7 +972,8 @@ mod linux {
                             let _ = reply.send(json!({
                                 "ok": true,
                                 "outputs": outputs,
-                                "image": state.current_image.as_ref().map(|(p, _)| p.display().to_string()),
+                                "image": state.current_path.as_ref().map(|p| p.display().to_string()),
+                                "stamp": state.stamp,
                             }));
                         }
                         Cmd::Quit { reply } => {
@@ -831,6 +986,7 @@ mod linux {
             .map_err(|e| anyhow!("inserting command channel: {e}"))?;
 
         while !app.should_quit {
+            app.tidy();
             event_loop.dispatch(None, &mut app)?;
             let _ = conn.flush();
         }
@@ -868,5 +1024,12 @@ mod tests {
 
         blend_bgrx(&prev, &curr, &mut dst, 256);
         assert_eq!(dst, curr);
+    }
+
+    #[test]
+    fn large_outputs_fade_at_half_the_rate() {
+        assert!(frame_interval(2560, 1440) < Duration::from_millis(16), "every frame at 60 Hz");
+        let uhd = frame_interval(3840, 2160);
+        assert!(uhd > Duration::from_millis(17) && uhd < Duration::from_millis(33));
     }
 }

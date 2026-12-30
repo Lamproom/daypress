@@ -18,7 +18,12 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
+    /// `lamproom` is whatever theme the suite wears now, so the result is
+    /// always a theme of its own.
     pub fn parse(name: &str, custom_bg: Option<&str>) -> Result<Self> {
+        if name.trim().eq_ignore_ascii_case(crate::config::SUITE_THEME) {
+            return Self::parse(bar_anchor::palette::active_theme().daypress_name(), None);
+        }
         match name.trim().to_ascii_lowercase().as_str() {
             "nord" | "polar-night" | "dark" => Ok(Self::Nord),
             "nord0" | "nord-0" => Ok(Self::Nord0),
@@ -36,7 +41,7 @@ impl ThemePreset {
             }
             other if other.starts_with('#') => Ok(Self::Custom(parse_hex(other)?)),
             other => bail!(
-                "unknown theme `{other}` (use nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, or #rrggbb)"
+                "unknown theme `{other}` (use lamproom, nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, or #rrggbb)"
             ),
         }
     }

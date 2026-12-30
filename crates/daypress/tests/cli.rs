@@ -39,6 +39,8 @@ impl Desk {
             .env("DAYPRESS_PLATES_DIR", plates)
             .env("DAYPRESS_APPLY_CMD", &self.apply)
             .env("HOME", self.root.join("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("BAR_ANCHOR_STATE_DIR")
             .env_remove("XDG_CACHE_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::null());
@@ -145,7 +147,10 @@ fn a_failed_swap_is_reported_and_changes_nothing_else() {
     d.ok(&["apply"]);
     let before = d.state();
     d.apply = "false".into();
+    let png = std::fs::read(d.root.join("cache/current.png")).unwrap();
     d.fails(&["next"]);
+    assert_eq!(std::fs::read(d.root.join("cache/current.png")).unwrap(), png);
+    assert!(!d.root.join("cache/previous.png").exists());
     let mut after = d.state();
     assert!(after["last_error"].as_str().unwrap().contains("exited with"));
     after["last_error"] = Value::Null;
@@ -206,7 +211,11 @@ fn a_broken_setup_shows_everywhere() {
         d.fails(&["apply"]);
         let doctor = d.run(&["doctor"]);
         assert!(!doctor.status.success());
-        assert!(String::from_utf8_lossy(&doctor.stdout).contains("FAIL:"), "{file} {text}");
+        assert!(
+            String::from_utf8_lossy(&doctor.stdout).contains("\nfail ")
+                || doctor.stdout.starts_with(b"fail "),
+            "{file} {text}"
+        );
 
         let mut bar = d.cmd(&["bar"]).stdout(Stdio::piped()).spawn().unwrap();
         let mut first = String::new();
@@ -302,4 +311,47 @@ fn theme_and_card_short_circuit_when_up_to_date() {
     d.ok(&["card", "off"]);
     assert_eq!(calls(), 6);
     assert!(png.is_file());
+}
+
+#[test]
+fn pinning_what_is_shown_only_saves_the_pin() {
+    let mut d = Desk::new();
+    let log = d.root.join("apply.log");
+    d.apply = format!("echo x >> '{}'", log.display());
+    d.ok(&["apply"]);
+    let id = d.current();
+    assert!(d.ok(&["pin", &id]).contains("already on the desktop"));
+    assert_eq!(d.state()["pinned_plate"], id);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    d.ok(&["apply"]);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2, "apply repairs");
+}
+
+#[test]
+fn new_plates_follow_the_suites_theme() {
+    let d = Desk::new();
+    let suite = d.root.join("home/.local/state/lamproom");
+    std::fs::create_dir_all(&suite).unwrap();
+    let theme = |d: &Desk| {
+        let raw = d.ok(&["status", "--json"]);
+        serde_json::from_str::<Value>(&raw).unwrap()["theme"].clone()
+    };
+    assert_eq!(theme(&d), "nord");
+    std::fs::write(suite.join("theme.json"), r#"{"theme":"paper"}"#).unwrap();
+    assert_eq!(theme(&d), "warm-paper");
+    d.ok(&["theme", "gruvbox"]);
+    assert_eq!(theme(&d), "gruvbox");
+    d.ok(&["theme", "lamproom"]);
+    assert_eq!(theme(&d), "warm-paper");
+}
+
+#[test]
+fn a_plate_nobody_replaced_is_reported() {
+    let d = Desk::new();
+    d.ok(&["apply", "--date", "2020-01-01"]);
+    let status: Value = serde_json::from_str(&d.ok(&["status", "--json"])).unwrap();
+    assert_eq!((&status["lamp"]["class"], &status["stale"]), (&"stale".into(), &true.into()));
+    let doctor = d.run(&["doctor"]);
+    assert_eq!(doctor.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("\nfail today's plate"));
 }

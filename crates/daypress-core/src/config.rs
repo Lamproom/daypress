@@ -7,7 +7,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CycleMode {
-    /// Consumes unseen plates without repeating until stock runs out (`stock-check` warns < min_stock_days).
+    /// Prefers unseen plates on days without one of their own; `stock-check` warns when fewer than
+    /// `min_stock_days` plates are left. A plate with a day of its own returns every year and never runs out.
     #[default]
     Almanac,
     /// Loops over seasonal plates deterministically year after year (for curated 365-plate sets).
@@ -23,9 +24,15 @@ pub struct BarConfig {
 
 impl Default for BarConfig {
     fn default() -> Self {
-        Self { namespace: "waybar".to_string(), drawer_width: 404 }
+        Self { namespace: "waybar".to_string(), drawer_width: MIN_DRAWER_WIDTH }
     }
 }
+
+/// The narrowest the drawer can be laid out.
+pub const MIN_DRAWER_WIDTH: i32 = 404;
+
+/// The config's `theme` that follows the suite's (`lamproom theme`).
+pub const SUITE_THEME: &str = "lamproom";
 
 /// The drawer's look. Its colors are bar-anchor's, shared by every drawer;
 /// the keys `from` and `accent` that once followed Waybar's are ignored
@@ -70,12 +77,59 @@ pub struct Config {
     pub plates_dir: Option<String>,
     pub bar: BarConfig,
     pub theme_sync: ThemeSyncConfig,
+    /// Settings that load but do nothing: misspelled keys, values out of range.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+}
+
+/// Every key the config knows, by table. `from` and `accent` are retired and
+/// still accepted.
+const KEYS: &[(&str, &[&str])] = &[
+    (
+        "",
+        &[
+            "theme",
+            "custom_bg",
+            "nord_embrace",
+            "show_card",
+            "show_matte",
+            "width",
+            "height",
+            "min_stock_days",
+            "cycle",
+            "backend",
+            "apply_cmd",
+            "plates_dir",
+            "bar",
+            "theme_sync",
+        ],
+    ),
+    ("bar", &["namespace", "drawer_width"]),
+    ("theme_sync", &["font", "from", "accent"]),
+];
+
+fn unknown_keys(raw: &str) -> Vec<String> {
+    let Ok(root) = raw.parse::<toml::Table>() else { return Vec::new() };
+    let mut found = Vec::new();
+    for (table, known) in KEYS {
+        let (keys, prefix) = if table.is_empty() {
+            (Some(&root), String::new())
+        } else {
+            (root.get(*table).and_then(toml::Value::as_table), format!("{table}."))
+        };
+        for key in keys.into_iter().flat_map(|t| t.keys()) {
+            if !known.contains(&key.as_str()) {
+                found.push(format!("unknown key `{prefix}{key}` is ignored"));
+            }
+        }
+    }
+    found
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: "nord".to_string(),
+            theme: SUITE_THEME.to_string(),
             custom_bg: None,
             nord_embrace: 0.90,
             show_card: true,
@@ -89,6 +143,7 @@ impl Default for Config {
             plates_dir: None,
             bar: BarConfig::default(),
             theme_sync: ThemeSyncConfig::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -120,9 +175,16 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(raw) => {
-                let cfg: Self = toml::from_str(&raw)
+                let mut cfg: Self = toml::from_str(&raw)
                     .with_context(|| format!("invalid config at {}", path.display()))?;
                 cfg.validate().with_context(|| format!("invalid config at {}", path.display()))?;
+                cfg.warnings = unknown_keys(&raw);
+                let width = cfg.bar.drawer_width;
+                if width < MIN_DRAWER_WIDTH {
+                    cfg.warnings.push(format!(
+                        "bar.drawer_width = {width} is too narrow; the drawer uses {MIN_DRAWER_WIDTH}"
+                    ));
+                }
                 Ok(cfg)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -149,7 +211,7 @@ mod tests {
     #[test]
     fn missing_config_uses_defaults() {
         let cfg = Config::load(Path::new("/tmp/nonexistent-daypress-cfg-4821.toml")).unwrap();
-        assert_eq!(cfg.theme, "nord");
+        assert_eq!(cfg.theme, SUITE_THEME);
         assert_eq!(cfg.width, 2560);
         assert_eq!(cfg.height, 1440);
         assert_eq!(cfg.min_stock_days, 7);
@@ -190,6 +252,26 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&tmp).unwrap();
         assert_eq!(cfg.theme_sync.font.as_deref(), Some("Iosevka"));
+        assert!(cfg.warnings.is_empty());
+    }
+
+    #[test]
+    fn settings_that_do_nothing_are_named() {
+        let dir = crate::fsutil::TestDir::new("cfg-warn");
+        let tmp = dir.0.join("config.toml");
+        std::fs::write(&tmp, "tehme = \"nord\"\n[bar]\ndrawer_width = 380\nwidht = 1\n").unwrap();
+        let warnings = Config::load(&tmp).unwrap().warnings.join("\n");
+        for part in ["`tehme`", "`bar.widht`", "380"] {
+            assert!(warnings.contains(part), "{part}: {warnings}");
+        }
+        // A key the config gains must be added to the list too.
+        let full = Config {
+            custom_bg: Some("#000000".into()),
+            plates_dir: Some("x".into()),
+            theme_sync: ThemeSyncConfig { font: Some("x".into()) },
+            ..Config::default()
+        };
+        assert_eq!(unknown_keys(&toml::to_string(&full).unwrap()), Vec::<String>::new());
     }
 
     #[test]

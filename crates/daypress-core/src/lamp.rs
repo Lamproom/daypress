@@ -1,8 +1,9 @@
 //! Waybar lamp output (`one JSON object per line`).
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::almanac::Almanac;
@@ -17,12 +18,42 @@ fn file_sig(path: &Path) -> FileSig {
     std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
+/// From this hour a plate still from yesterday counts as stale; before it,
+/// the day's `apply` may simply not have run yet.
+pub const STALE_FROM_HOUR: u32 = 12;
+
+/// What the lamp depends on besides the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    pub today: NaiveDate,
+    /// Whether [`STALE_FROM_HOUR`] has come.
+    pub late: bool,
+    /// The built-in wallpaper daemon should be running and is not.
+    pub daemon_down: bool,
+}
+
+impl Moment {
+    /// The start of `today`, with nothing wrong.
+    pub fn on(today: NaiveDate) -> Self {
+        Self { today, late: false, daemon_down: false }
+    }
+
+    pub fn now(cfg: &Config) -> Self {
+        let now = Local::now();
+        Self {
+            today: now.date_naive(),
+            late: now.hour() >= STALE_FROM_HOUR,
+            daemon_down: crate::desk::daemon_down(cfg),
+        }
+    }
+}
+
 /// What Daypress reads from disk, each part with its own failure, so a broken
 /// one shows as broken rather than as defaults.
 pub struct Loaded {
     pub cfg: Config,
     pub plates_dir: PathBuf,
-    pub almanac: Option<Almanac>,
+    pub almanac: Option<Arc<Almanac>>,
     pub state: State,
     pub errors: Vec<String>,
 }
@@ -35,7 +66,10 @@ impl Loaded {
             Config::default()
         });
         let plates_dir = paths::resolve_plates_dir(&cfg);
-        let almanac = Almanac::load(&plates_dir).map_err(|e| errors.push(format!("{e:#}"))).ok();
+        let almanac = Almanac::load(&plates_dir)
+            .map_err(|e| errors.push(format!("{e:#}")))
+            .ok()
+            .map(Arc::new);
         let state = State::load(&paths::state_file()).unwrap_or_else(|e| {
             errors.push(format!("{e:#}"));
             State::default()
@@ -47,25 +81,27 @@ impl Loaded {
         Self { cfg, plates_dir, almanac, state, errors }
     }
 
-    pub fn lamp(&self, today: NaiveDate) -> Lamp {
+    pub fn lamp(&self, now: Moment) -> Lamp {
         match self.errors.first() {
             Some(e) => Lamp::broken(e),
-            None => Lamp::build(self.almanac.as_ref(), &self.state, &self.cfg, today),
+            None => Lamp::build(self.almanac.as_deref(), &self.state, &self.cfg, now),
         }
     }
 }
 
 /// Reuses parsed `Config`, `Almanac`, and `State` across calls while their
-/// path, mtime, and file size remain unchanged.
+/// path, mtime, and file size remain unchanged. An almanac that failed to load
+/// is read again every time: an upgrade may still be writing its plates.
 #[derive(Default)]
 pub struct LoadedCache {
     config_key: Option<(PathBuf, FileSig)>,
     config_entry: Option<(Config, Option<String>)>,
     almanac_key: Option<(PathBuf, FileSig)>,
-    almanac_entry: Option<(Option<Almanac>, Option<String>)>,
+    almanac_entry: Option<(Option<Arc<Almanac>>, Option<String>)>,
     state_key: Option<(PathBuf, FileSig)>,
     state_entry: Option<(State, Option<String>)>,
     last: Option<Loaded>,
+    generation: u64,
     #[cfg(test)]
     loads: (usize, usize, usize),
 }
@@ -73,6 +109,11 @@ pub struct LoadedCache {
 impl LoadedCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Counts the reads that found something changed.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn read(&mut self) -> &Loaded {
@@ -107,18 +148,20 @@ impl LoadedCache {
         let plates_dir = resolve_plates(cfg);
         let manifest_path = plates_dir.join("almanac.toml");
         let alm_key = (plates_dir.clone(), file_sig(&manifest_path));
-        if self.almanac_key.as_ref() != Some(&alm_key) {
+        let failed = self.almanac_entry.as_ref().is_some_and(|(_, e)| e.is_some());
+        if self.almanac_key.as_ref() != Some(&alm_key) || failed {
             let entry = match Almanac::load(&plates_dir) {
-                Ok(alm) => (Some(alm), None),
+                Ok(alm) => (Some(Arc::new(alm)), None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             };
             self.almanac_key = Some(alm_key);
-            self.almanac_entry = Some(entry);
             #[cfg(test)]
             {
                 self.loads.1 += 1;
             }
-            changed = true;
+            changed |=
+                self.almanac_entry.as_ref().map(|(_, e)| e) != Some(&entry.1) || entry.0.is_some();
+            self.almanac_entry = Some(entry);
         }
         let (almanac, alm_err) = self.almanac_entry.as_ref().expect("almanac cached");
 
@@ -139,6 +182,7 @@ impl LoadedCache {
         let (state, st_err) = self.state_entry.as_ref().expect("state cached");
 
         if changed {
+            self.generation += 1;
             let mut errors = Vec::new();
             for err in [cfg_err, alm_err, st_err].into_iter().flatten() {
                 errors.push(err.clone());
@@ -181,7 +225,7 @@ impl Lamp {
         }
     }
 
-    pub fn build(almanac: Option<&Almanac>, state: &State, cfg: &Config, today: NaiveDate) -> Self {
+    pub fn build(almanac: Option<&Almanac>, state: &State, cfg: &Config, now: Moment) -> Self {
         if let Some(err) = &state.last_error {
             return Self {
                 text: format!("{LEAF} !"),
@@ -191,13 +235,22 @@ impl Lamp {
             };
         }
 
+        if now.daemon_down && state.current_plate.is_some() {
+            return Self {
+                text: format!("{LEAF} !"),
+                alt: "error".into(),
+                class: "error".into(),
+                tooltip: "Daypress wallpaper daemon is not running\nRun `daypress restart`".into(),
+            };
+        }
+
         let plate_info = almanac
             .and_then(|a| state.current_plate.as_deref().and_then(|id| a.get(id)).map(|p| (a, p)));
 
         let Some((alm, plate)) = plate_info else {
             let (class, tip) = match almanac {
                 Some(a) => {
-                    let unseen = state.unseen_count(a);
+                    let unseen = state.stock(a);
                     if cfg.cycle == CycleMode::Almanac && unseen < cfg.min_stock_days {
                         (
                             "low",
@@ -227,8 +280,8 @@ impl Lamp {
             };
         };
 
-        let month_theme = crate::almanac::month_theme(today.month());
-        let unseen = state.unseen_count(alm);
+        let month_theme = crate::almanac::month_theme(now.today.month());
+        let unseen = state.stock(alm);
         let low_stock = cfg.cycle == CycleMode::Almanac && unseen < cfg.min_stock_days;
 
         if state.pinned_plate.as_deref() == Some(plate.id.as_str()) {
@@ -237,8 +290,22 @@ impl Lamp {
                 alt: "pinned".into(),
                 class: "pinned".into(),
                 tooltip: format!(
-                    "Pinned: {} ({})\n{} - {}\nPool: {} unseen left",
+                    "Pinned: {} ({})\n{} - {}\n{} plates ready",
                     plate.latin, plate.common, month_theme.short, month_theme.focus, unseen
+                ),
+            };
+        }
+
+        if let Some(shown) = state.stale_since(now.today, now.late) {
+            return Self {
+                text: format!("{LEAF} stale"),
+                alt: "stale".into(),
+                class: "stale".into(),
+                tooltip: format!(
+                    "Still showing the plate of {}\n{} ({})\nNothing has run `daypress apply` since",
+                    shown.format("%b %-d"),
+                    plate.latin,
+                    plate.common
                 ),
             };
         }
@@ -249,7 +316,7 @@ impl Lamp {
                 alt: "low".into(),
                 class: "low".into(),
                 tooltip: format!(
-                    "{} ({}) - {} unseen plates left\nClick for board, right swaps, middle pins",
+                    "{} ({}) - {} plates left\nClick for board, right swaps, middle pins",
                     plate.latin, plate.common, unseen
                 ),
             };
@@ -296,26 +363,50 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
     }
 
+    fn now() -> Moment {
+        Moment::on(today())
+    }
+
     #[test]
-    fn classes_follow_the_state() {
+    fn a_wallpaper_that_stopped_changing_is_not_calm() {
         let (_dir, alm) = load(&[
             plate("a", 1, Category::Fern, Some("12-01")),
             plate("b", 2, Category::Fern, Some("12-02")),
         ]);
+        let cfg = Config { min_stock_days: 0, ..Config::default() };
+        let mut st = State::default();
+        st.record_applied("a", today());
+        let class = |st: &State, day: i64, late: bool, daemon_down: bool| {
+            let now = Moment { today: today() + chrono::Duration::days(day), late, daemon_down };
+            Lamp::build(Some(&alm), st, &cfg, now).class
+        };
+        assert_eq!(class(&st, 0, true, false), "armed");
+        assert_eq!(class(&st, 1, false, false), "armed", "the morning's apply may be due");
+        assert_eq!(class(&st, 1, true, false), "stale");
+        assert_eq!(class(&st, 2, false, false), "stale");
+        assert_eq!(class(&st, 0, false, true), "error");
+        st.pinned_plate = Some("a".into());
+        assert_eq!(class(&st, 9, true, false), "pinned", "a pinned plate stays on purpose");
+    }
+
+    #[test]
+    fn classes_follow_the_state() {
+        let (_dir, alm) =
+            load(&[plate("a", 1, Category::Fern, None), plate("b", 2, Category::Fern, None)]);
         let mut cfg = Config { min_stock_days: 0, ..Config::default() };
         let mut st = State::default();
-        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, today()).class, "armed");
+        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, now()).class, "armed");
         st.record_applied("a", today());
-        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, today()).class, "armed");
+        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, now()).class, "armed");
         cfg.min_stock_days = 5;
-        let low = Lamp::build(Some(&alm), &st, &cfg, today());
+        let low = Lamp::build(Some(&alm), &st, &cfg, now());
         assert_eq!((low.class.as_str(), low.text.as_str()), ("low", "\u{f032a} 1"));
         assert!(low.tooltip.contains("right swaps, middle pins"));
         st.pinned_plate = Some("a".into());
-        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, today()).class, "pinned");
+        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, now()).class, "pinned");
         st.last_error = Some("boom".into());
-        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, today()).class, "error");
-        assert_eq!(Lamp::build(None, &State::default(), &cfg, today()).class, "error");
+        assert_eq!(Lamp::build(Some(&alm), &st, &cfg, now()).class, "error");
+        assert_eq!(Lamp::build(None, &State::default(), &cfg, now()).class, "error");
     }
 
     #[test]
@@ -401,5 +492,24 @@ mod tests {
         bump(&cfg_path, 6);
         assert!(cache.read_at(&cfg_path, &state_path, |_| p_b.clone()).errors.is_empty());
         assert_eq!(cache.loads, (4, 3, 2));
+    }
+
+    #[test]
+    fn a_half_written_almanac_is_read_again() {
+        use crate::almanac::testing::write;
+        use crate::fsutil::TestDir;
+        let dir = TestDir::new("loaded-retry");
+        write(&dir, &[plate("a", 1, Category::Fern, Some("12-01"))]);
+        let svg = dir.0.join("a.svg");
+        let saved = std::fs::read(&svg).unwrap();
+        std::fs::remove_file(&svg).unwrap();
+        let (none, mut cache) = (dir.0.join("none"), LoadedCache::new());
+        assert!(!cache.read_at(&none, &none, |_| dir.0.clone()).errors.is_empty());
+        let before = cache.generation();
+        cache.read_at(&none, &none, |_| dir.0.clone());
+        assert_eq!(cache.generation(), before, "the same failure is no change");
+        std::fs::write(&svg, saved).unwrap();
+        assert!(cache.read_at(&none, &none, |_| dir.0.clone()).errors.is_empty());
+        assert!(cache.generation() > before);
     }
 }

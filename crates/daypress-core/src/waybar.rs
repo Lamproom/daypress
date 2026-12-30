@@ -13,17 +13,13 @@ pub struct BarLayout {
 
 impl BarLayout {
     pub fn hint(&self) -> bar_anchor::BarHint {
-        let edge = match self.position.as_deref() {
-            Some("bottom") => bar_anchor::Edge::Bottom,
-            Some("left") => bar_anchor::Edge::Left,
-            Some("right") => bar_anchor::Edge::Right,
+        let edge = self.position.as_deref().map(|p| match p {
+            "bottom" => bar_anchor::Edge::Bottom,
+            "left" => bar_anchor::Edge::Left,
+            "right" => bar_anchor::Edge::Right,
             _ => bar_anchor::Edge::Top,
-        };
-        bar_anchor::BarHint {
-            edge: Some(edge),
-            size: self.height.map(f64::from),
-            along: self.along,
-        }
+        });
+        bar_anchor::BarHint { edge, size: self.height.map(f64::from), along: self.along }
     }
 }
 

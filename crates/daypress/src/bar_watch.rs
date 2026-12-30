@@ -2,7 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
+    use chrono::{Local, NaiveTime, TimeZone};
+    use daypress_core::lamp::STALE_FROM_HOUR;
     use std::collections::{BTreeMap, HashSet};
     use std::ffi::{CString, OsStr, OsString};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -44,7 +45,11 @@ mod linux {
     pub enum WaitEvent {
         StdoutClosed,
         Timeout,
-        Changed { rewatch: bool },
+        Changed {
+            rewatch: bool,
+        },
+        /// The daemon at the other end of the watched connection ended.
+        DaemonGone,
     }
 
     pub struct InotifyWatcher {
@@ -105,6 +110,8 @@ mod linux {
     }
 
     impl InotifyWatcher {
+        /// `None` when any of `files` could not be watched (the user's inotify
+        /// limit is used up): a watcher deaf to one of them would show old news.
         pub fn new(files: &[PathBuf]) -> Option<Self> {
             // SAFETY: inotify_init1 takes flag bits and returns a new fd or -1.
             let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -121,24 +128,37 @@ mod linux {
                 // SAFETY: fd is open and c_path is NUL-terminated.
                 let wd =
                     unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_path.as_ptr(), WATCH_MASK) };
-                if wd >= 0 {
-                    watches
-                        .entry(wd)
-                        .and_modify(|existing: &mut WatchTarget| {
-                            existing.direct.extend(target.direct.iter().cloned());
-                            existing.ancestor.extend(target.ancestor.iter().cloned());
-                        })
-                        .or_insert(target);
+                if wd < 0 {
+                    return None;
                 }
+                watches
+                    .entry(wd)
+                    .and_modify(|existing: &mut WatchTarget| {
+                        existing.direct.extend(target.direct.iter().cloned());
+                        existing.ancestor.extend(target.ancestor.iter().cloned());
+                    })
+                    .or_insert(target);
             }
             Some(Self { fd, watches })
         }
 
-        pub fn wait(&self, timeout_ms: i32) -> WaitEvent {
-            self.wait_with_out_fd(timeout_ms, libc::STDOUT_FILENO)
+        /// Wait for a change, for `daemon` (a held connection) to end, or for
+        /// stdout's reader to leave.
+        pub fn wait(&self, timeout_ms: i32, daemon: Option<RawFd>) -> WaitEvent {
+            self.wait_on(timeout_ms, libc::STDOUT_FILENO, daemon)
         }
 
+        #[cfg(test)]
         pub(crate) fn wait_with_out_fd(&self, timeout_ms: i32, out_fd: RawFd) -> WaitEvent {
+            self.wait_on(timeout_ms, out_fd, None)
+        }
+
+        pub(crate) fn wait_on(
+            &self,
+            timeout_ms: i32,
+            out_fd: RawFd,
+            daemon: Option<RawFd>,
+        ) -> WaitEvent {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
             loop {
                 let remaining_ms = deadline
@@ -148,8 +168,10 @@ mod linux {
                 let mut fds = [
                     libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: out_fd, events: 0, revents: 0 },
+                    // poll skips a negative fd.
+                    libc::pollfd { fd: daemon.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
                 ];
-                // SAFETY: fds points to two valid pollfd entries.
+                // SAFETY: fds points to three valid pollfd entries.
                 let rc = unsafe {
                     libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, remaining_ms)
                 };
@@ -164,6 +186,9 @@ mod linux {
                 }
                 if rc == 0 {
                     return WaitEvent::Timeout;
+                }
+                if fds[2].revents != 0 {
+                    return WaitEvent::DaemonGone;
                 }
                 if fds[0].revents & libc::POLLIN != 0 {
                     let (dirty, rewatch, only_modify) = self.drain_events();
@@ -314,23 +339,29 @@ mod linux {
         }
     }
 
-    pub fn ms_until_next_local_midnight() -> i32 {
+    /// How long until the lamp may change on its own: at midday, when
+    /// yesterday's plate turns stale, or at midnight. An hour at most, since
+    /// this clock stops while the machine sleeps.
+    pub fn ms_until_next_check() -> i32 {
         let now = Local::now();
-        let Some(tomorrow) = now.date_naive().succ_opt() else {
-            return MAX_TIMEOUT_MS;
+        let today = now.date_naive();
+        let at = |day: chrono::NaiveDate, hour: u32| {
+            let naive = day.and_time(NaiveTime::from_hms_opt(hour, 0, 1).expect("valid time"));
+            Local.from_local_datetime(&naive).earliest()
         };
-        let target_naive = tomorrow.and_time(NaiveTime::from_hms_opt(0, 0, 1).expect("valid time"));
-        let target = Local
-            .from_local_datetime(&target_naive)
-            .earliest()
-            .unwrap_or_else(|| now + ChronoDuration::seconds(60));
-        let delta_ms = (target - now).num_milliseconds();
-        delta_ms.clamp(i64::from(MIN_TIMEOUT_MS), i64::from(MAX_TIMEOUT_MS)) as i32
+        let next = [at(today, STALE_FROM_HOUR), today.succ_opt().and_then(|d| at(d, 0))]
+            .into_iter()
+            .flatten()
+            .map(|t| (t - now).num_milliseconds())
+            .filter(|ms| *ms > 0)
+            .min()
+            .unwrap_or(60_000);
+        next.clamp(i64::from(MIN_TIMEOUT_MS), i64::from(MAX_TIMEOUT_MS)) as i32
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{InotifyWatcher, WaitEvent, ms_until_next_local_midnight};
+pub use linux::{InotifyWatcher, WaitEvent, ms_until_next_check};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -441,5 +472,32 @@ mod tests {
         let watcher = InotifyWatcher::new(std::slice::from_ref(&target)).unwrap();
         drop(rd);
         assert!(matches!(watcher.wait_with_out_fd(500, wr.as_raw_fd()), WaitEvent::StdoutClosed));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_watched_is_not_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("denied");
+        let closed = dir.0.join("closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root may watch anything, so there is nothing to refuse it.
+        let is_root = std::fs::read_dir(&closed).is_ok();
+        let watcher = InotifyWatcher::new(&[dir.0.join("state.json"), closed.join("x")]);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_root || watcher.is_none());
+    }
+
+    #[test]
+    fn the_end_of_the_daemon_is_an_event() {
+        use std::os::fd::AsRawFd;
+        let dir = TempDir::new("daemon");
+        let watcher = InotifyWatcher::new(&[dir.0.join("state.json")]).unwrap();
+        let (_rd, wr) = pipe();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let wait = |ms| watcher.wait_on(ms, wr.as_raw_fd(), Some(ours.as_raw_fd()));
+        assert!(matches!(wait(50), WaitEvent::Timeout));
+        drop(theirs);
+        assert!(matches!(wait(500), WaitEvent::DaemonGone));
     }
 }

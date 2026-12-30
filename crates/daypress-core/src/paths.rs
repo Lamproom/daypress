@@ -104,6 +104,12 @@ pub fn last_render_png() -> PathBuf {
     cache_dir().join("current.png")
 }
 
+/// The render on the desktop while its replacement is tried, put back if that
+/// fails.
+pub fn previous_render_png() -> PathBuf {
+    cache_dir().join("previous.png")
+}
+
 /// Input signature recorded alongside `current.png` after a successful apply.
 pub fn last_render_stamp() -> PathBuf {
     cache_dir().join("current.stamp")

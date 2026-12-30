@@ -8,9 +8,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use args::Args;
 use chrono::{Datelike, Local, NaiveDate};
 use daypress_core::almanac::{Almanac, Category, is_mm_dd, month_theme};
-use daypress_core::config::{Config, WallpaperBackend};
+use daypress_core::config::{Config, SUITE_THEME, WallpaperBackend};
+use daypress_core::desk;
 use daypress_core::fsutil::{FileLock, write_atomic, write_atomic_nosync};
-use daypress_core::lamp::{Lamp, Loaded};
+use daypress_core::lamp::{Loaded, LoadedCache, Moment};
 use daypress_core::oklch::ThemePreset;
 use daypress_core::paths;
 use daypress_core::render::{self, options_from_config};
@@ -35,31 +36,34 @@ Usage:
   daypress daemon                 Run the built-in Wayland layer-shell wallpaper daemon
   daypress toggle [--center]      Open or close the daypress-board drawer
   daypress show [--center]        Open the daypress-board drawer
+  daypress hide                   Close the daypress-board drawer
   daypress apply [opts]           Render and apply today's wallpaper (builtin daemon or apply_cmd)
                                   (--plate keeps it for the day; --dry-run only renders)
      [--date YYYY-MM-DD] [--plate <id>] [--theme <name>] [--no-card] [--dry-run]
   daypress next                   Swap today to the next in-season plate and apply
   daypress pin [<id>|off]         Pin today (or <id>), or release an active pin
   daypress ban [<id>] [--reason <text>]
-                                  Flag a defective plate and swap away immediately
-  daypress unban <id>             Clear a flag on a plate
+                                  Flag a defective plate and swap away immediately (or `flag`)
+  daypress unban <id>             Clear a flag on a plate (or `unflag`)
   daypress pick <id> [--day MM-DD]
                                   Assign a plate to today (or MM-DD) every year
   daypress unpick [MM-DD]         Clear today's (or that day's) pick and swap
-  daypress bias <cat> <0|1|2>     Set representation weight (conifer|fern|fungi|cactus|berry|leaf)
-  daypress theme <name>           Set theme (nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, #rrggbb, default)
+  daypress bias <cat> <0|1|2>     Turn a category off (0) or on (1); 2 doubles its odds on days
+                                  without a plate of their own (conifer|fern|fungi|cactus|berry|leaf)
+  daypress theme <name>           Set theme (lamproom, nord, nord0, gruvbox, catppuccin, tokyo-night, rose-pine, kanagawa, warm-paper, latte, raw, #rrggbb, default)
   daypress card <on|off>          Toggle the left-side Species Info Card on desktop renders
   daypress render <id> --out <png> [--theme <name>] [--width W] [--height H] [--no-card] [--no-matte]
   daypress trace <raster> --out <svg> [--preset sharp|lacy|organic] [--max-k 12] [--k N]
                                   [--alphamax F] [--opttolerance F] [--min-area N] [--min-de F]
                                   [--turdsize N] [--no-demat] [--no-overlap] [--json|--toml]
                                   (--toml prints the almanac.toml colors)
-  daypress status                 Print active wallpaper and pool summary
+  daypress status [--json]        Print active wallpaper and pool summary
   daypress list [--cat <cat>]     List cataloged plates
   daypress calendar [--month N]   Show themed calendar slots (1..12)
   daypress stock-check [--min-days N]
-                                  Exit non-zero with error line when unseen stock runs low
-  daypress doctor                 Verify config, plates, potrace, and awww setup
+                                  Exit non-zero with error line when plates run low
+  daypress restart                Restart the built-in wallpaper daemon
+  daypress doctor                 Verify config, plates, wallpaper backend and drawer
   daypress --version
 ";
 
@@ -180,22 +184,41 @@ struct ApplyOpts<'a> {
     theme: Option<&'a str>,
     show_card: Option<bool>,
     dry_run: bool,
+    /// Take an `apply_cmd`'s last success as still showing. Off for `apply`,
+    /// which is how to put a lost wallpaper back.
+    trust_command: bool,
 }
 
 impl ApplyOpts<'_> {
     fn on(date: NaiveDate) -> Self {
-        Self { date, theme: None, show_card: None, dry_run: false }
+        Self { date, theme: None, show_card: None, dry_run: false, trust_command: false }
     }
 }
 
 /// Render `plate_id`, put it on the desktop and save `change`. Nothing about
 /// the plate is saved unless it was applied; a failure is saved as `last_error`.
+/// What the desktop already shows is only saved.
 fn apply_plate(
     desk: &Desk,
     plate_id: &str,
     opts: &ApplyOpts<'_>,
     change: impl FnOnce(&mut State),
 ) -> Result<()> {
+    if !opts.dry_run
+        && let Some(plate) = desk.almanac.get(plate_id)
+    {
+        let theme = active_theme(&desk.cfg, &desk.state, opts.theme)?;
+        let card =
+            opts.show_card.unwrap_or_else(|| active_show_card(&desk.cfg, &desk.state, false));
+        if already_shown(desk, plate, opts.date, &theme, card, opts.trust_command) {
+            update(|st| {
+                change(st);
+                Ok(())
+            })?;
+            out!("{} ({}) is already on the desktop", plate.latin, plate.id);
+            return Ok(());
+        }
+    }
     let out = match put_on_desktop(desk, plate_id, opts) {
         Ok(out) => out,
         Err(e) if opts.dry_run => return Err(e),
@@ -284,6 +307,47 @@ fn is_current_render_fresh(
     saved == render_stamp(desk, plate, &date_label, theme, show_card)
 }
 
+/// Whether the desktop already shows this render. The built-in daemon says
+/// what it shows; a command's program can't, so its last success counts only
+/// where `trust_command` allows.
+fn already_shown(
+    desk: &Desk,
+    plate: &daypress_core::almanac::Plate,
+    date: NaiveDate,
+    theme: &ThemePreset,
+    show_card: bool,
+    trust_command: bool,
+) -> bool {
+    if !is_current_render_fresh(desk, plate, date, theme, show_card) {
+        return false;
+    }
+    if desk::backend(&desk.cfg) != WallpaperBackend::Builtin {
+        return trust_command;
+    }
+    let stamp = render_stamp(desk, plate, &date_label_for(plate, date), theme, show_card);
+    wallpaper::shown_stamp().is_some_and(|s| s == stamp)
+}
+
+/// Run `replace`, which writes and applies `png`, and put the old image back
+/// when it fails: the daemon and the lock screen read it at their next start.
+fn keep_on_failure(png: &Path, replace: impl FnOnce() -> Result<()>) -> Result<()> {
+    let previous = paths::previous_render_png();
+    let _ = std::fs::remove_file(&previous);
+    let kept = std::fs::hard_link(png, &previous).is_ok()
+        || (png.is_file() && std::fs::copy(png, &previous).is_ok());
+    let done = replace();
+    if done.is_err() {
+        if kept {
+            let _ = std::fs::rename(&previous, png);
+        } else {
+            let _ = std::fs::remove_file(png);
+        }
+    }
+    // Renaming a link over its own file leaves both, so this always runs.
+    let _ = std::fs::remove_file(&previous);
+    done
+}
+
 fn put_on_desktop(desk: &Desk, plate_id: &str, opts: &ApplyOpts<'_>) -> Result<PathBuf> {
     let Desk { cfg, almanac, state, .. } = desk;
     let plate = almanac.get(plate_id).ok_or_else(|| anyhow!("unknown plate `{plate_id}`"))?;
@@ -294,22 +358,24 @@ fn put_on_desktop(desk: &Desk, plate_id: &str, opts: &ApplyOpts<'_>) -> Result<P
     let r_opts =
         options_from_config(cfg, &theme, cfg.width, cfg.height, show_card, Some(&date_label));
     let out = if opts.dry_run { paths::dry_run_png() } else { paths::last_render_png() };
-    render::render_to_cache_file(&raw_svg, plate, &r_opts, &out)?;
-    if !opts.dry_run {
-        let env = std::env::var("DAYPRESS_APPLY_CMD").ok().filter(|c| !c.trim().is_empty());
-        let linux_wayland =
-            cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-        match cfg.resolved_backend(env.as_deref(), linux_wayland) {
+    if opts.dry_run {
+        render::render_to_cache_file(&raw_svg, plate, &r_opts, &out)?;
+        return Ok(out);
+    }
+    let stamp = render_stamp(desk, plate, &date_label, &theme, show_card);
+    keep_on_failure(&out, || {
+        render::render_to_cache_file(&raw_svg, plate, &r_opts, &out)?;
+        match desk::backend(cfg) {
             WallpaperBackend::Builtin => {
-                wallpaper::apply_via_daemon(&out, wallpaper::DEFAULT_FADE_MS)?;
+                wallpaper::apply_via_daemon(&out, wallpaper::DEFAULT_FADE_MS, &stamp)
             }
             WallpaperBackend::Command | WallpaperBackend::Auto => {
-                run_apply_command(env.as_deref().unwrap_or(&cfg.apply_cmd), &out, APPLY_TIMEOUT)?;
+                let env = desk::env_apply_cmd();
+                run_apply_command(env.as_deref().unwrap_or(&cfg.apply_cmd), &out, APPLY_TIMEOUT)
             }
         }
-        let stamp = render_stamp(desk, plate, &date_label, &theme, show_card);
-        let _ = write_atomic_nosync(&paths::last_render_stamp(), stamp.as_bytes());
-    }
+    })?;
+    let _ = write_atomic_nosync(&paths::last_render_stamp(), stamp.as_bytes());
     Ok(out)
 }
 
@@ -330,7 +396,7 @@ fn redraw_current(
     };
     let shown = desk.state.current_date.as_deref().and_then(|d| d.parse().ok());
     let date = shown.unwrap_or_else(today);
-    apply_plate(desk, id, &ApplyOpts { date, theme, show_card, dry_run: false }, change)
+    apply_plate(desk, id, &ApplyOpts { theme, show_card, ..ApplyOpts::on(date) }, change)
 }
 
 fn today() -> NaiveDate {
@@ -350,11 +416,18 @@ fn run(argv: &[String]) -> Result<i32> {
             wallpaper::run_daemon()
         }
         "toggle" | "show" => cmd_toggle(args),
+        "hide" => cmd_hide(args),
+        "restart" => {
+            args.finish()?;
+            wallpaper::restart_daemon()?;
+            out!("wallpaper daemon restarted");
+            Ok(0)
+        }
         "apply" => cmd_apply(args),
         "next" => cmd_next(args),
         "pin" => cmd_pin(args),
-        "ban" => cmd_ban(args),
-        "unban" => cmd_unban(args),
+        "ban" | "flag" => cmd_ban(args),
+        "unban" | "unflag" => cmd_unban(args),
         "pick" => cmd_pick(args),
         "unpick" => cmd_unpick(args),
         "bias" => cmd_bias(args),
@@ -388,64 +461,131 @@ fn write_bar_line(out: &mut impl Write, line: &str) -> Result<bool> {
 }
 
 fn bar_watch_targets(plates_dir: &Path) -> Vec<PathBuf> {
-    let mut files = vec![paths::state_file(), paths::config_file()];
+    let mut files = vec![paths::state_file(), paths::config_file(), paths::daemon_socket()];
     if !plates_dir.as_os_str().is_empty() {
         files.push(plates_dir.join("almanac.toml"));
     }
     files
 }
 
+/// How long the wallpaper daemon may be gone before the lamp says so: a
+/// restart, or a login where the bar came first, is no news.
+const DAEMON_GRACE: Duration = Duration::from_secs(5);
+/// How often `bar` looks again without inotify, and for how long before it
+/// tries inotify once more.
+const POLL_EVERY: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const POLL_FOR: Duration = Duration::from_secs(60);
+
+/// What `bar` keeps between readings.
+struct Bar<W: Write> {
+    out: W,
+    cache: LoadedCache,
+    last_line: String,
+    plates_dir: PathBuf,
+    /// Since when the daemon has been missing.
+    down_since: Option<Instant>,
+    /// Readings in a row without an almanac.
+    failures: u32,
+}
+
+impl<W: Write> Bar<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            cache: LoadedCache::new(),
+            last_line: String::new(),
+            plates_dir: PathBuf::new(),
+            down_since: None,
+            failures: 0,
+        }
+    }
+
+    /// Read everything and print the lamp if it changed. `Ok(None)` when the
+    /// reader is gone, otherwise how soon to look again, if a problem may
+    /// clear without a file changing.
+    fn show(&mut self) -> Result<Option<Option<Duration>>> {
+        let loaded = self.cache.read();
+        self.plates_dir.clone_from(&loaded.plates_dir);
+        let mut now = Moment::now(&loaded.cfg);
+        let mut again = None;
+        if now.daemon_down {
+            let missing = self.down_since.get_or_insert_with(Instant::now).elapsed();
+            if missing < DAEMON_GRACE {
+                now.daemon_down = false;
+                again = Some(DAEMON_GRACE - missing);
+            }
+        } else {
+            self.down_since = None;
+        }
+        // An upgrade writes the almanac before most of its plates.
+        if loaded.almanac.is_none() {
+            self.failures = self.failures.saturating_add(1);
+            again = Some(Duration::from_secs(if self.failures <= 15 { 2 } else { 60 }));
+        } else {
+            self.failures = 0;
+        }
+        let line = loaded.lamp(now).with_pango_tooltip().to_json_line();
+        if line != self.last_line {
+            if !write_bar_line(&mut self.out, &line)? {
+                return Ok(None);
+            }
+            self.last_line = line;
+        }
+        Ok(Some(again))
+    }
+
+    /// Look every second, for `limit` or for good. `false` when the reader is gone.
+    fn poll(&mut self, limit: Option<Duration>) -> Result<bool> {
+        let started = Instant::now();
+        while limit.is_none_or(|l| started.elapsed() < l) {
+            if self.show()?.is_none() {
+                return Ok(false);
+            }
+            std::thread::sleep(POLL_EVERY);
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn cmd_bar(args: Args) -> Result<i32> {
+    use std::os::fd::AsRawFd;
     args.finish()?;
-    let mut out = std::io::stdout().lock();
-    let mut last_line = String::new();
-    let mut last_today = today();
-    let mut plates_dir = PathBuf::new();
-    let mut watched_targets = bar_watch_targets(&plates_dir);
-    let mut watcher = bar_watch::InotifyWatcher::new(&watched_targets);
-    let mut dirty = true;
-
+    let mut bar = Bar::new(std::io::stdout().lock());
+    let mut daemon: Option<UnixStream> = None;
+    let mut watched = PathBuf::new();
+    let mut watcher = bar_watch::InotifyWatcher::new(&bar_watch_targets(&watched));
     loop {
-        if watcher.is_none() {
-            return cmd_bar_poll_loop(&mut out, &mut last_line, &mut plates_dir);
-        }
-        if dirty {
-            let now_today = today();
-            let loaded = Loaded::read();
-            if plates_dir != loaded.plates_dir {
-                plates_dir.clone_from(&loaded.plates_dir);
-                watched_targets = bar_watch_targets(&plates_dir);
-                watcher = bar_watch::InotifyWatcher::new(&watched_targets);
-                // Re-read once after installing the new almanac.toml watch so
-                // changes during watch setup cannot be missed.
-                continue;
-            }
-            last_today = now_today;
-            dirty = false;
-            let line = loaded.lamp(now_today).with_pango_tooltip().to_json_line();
-            if line != last_line {
-                if !write_bar_line(&mut out, &line)? {
-                    return Ok(0);
-                }
-                last_line = line;
-            }
-        }
         let Some(w) = &watcher else {
-            return cmd_bar_poll_loop(&mut out, &mut last_line, &mut plates_dir);
-        };
-        match w.wait(bar_watch::ms_until_next_local_midnight()) {
-            bar_watch::WaitEvent::StdoutClosed => return Ok(0),
-            bar_watch::WaitEvent::Timeout => {
-                if today() != last_today {
-                    dirty = true;
-                }
+            if !bar.poll(Some(POLL_FOR))? {
+                return Ok(0);
             }
+            watched.clone_from(&bar.plates_dir);
+            watcher = bar_watch::InotifyWatcher::new(&bar_watch_targets(&watched));
+            continue;
+        };
+        if daemon.is_none() {
+            daemon = wallpaper::watch_daemon();
+        }
+        let Some(again) = bar.show()? else { return Ok(0) };
+        if watched != bar.plates_dir {
+            // Read again once the new almanac is watched, so a change made
+            // meanwhile is not missed.
+            watched.clone_from(&bar.plates_dir);
+            watcher = bar_watch::InotifyWatcher::new(&bar_watch_targets(&watched));
+            continue;
+        }
+        let quiet = bar_watch::ms_until_next_check();
+        let wait = again.map_or(quiet, |d| quiet.min(d.as_millis() as i32 + 1));
+        match w.wait(wait, daemon.as_ref().map(|d| d.as_raw_fd())) {
+            bar_watch::WaitEvent::StdoutClosed => return Ok(0),
+            bar_watch::WaitEvent::Timeout => {}
+            bar_watch::WaitEvent::DaemonGone => daemon = None,
             bar_watch::WaitEvent::Changed { rewatch } => {
                 if rewatch {
-                    watcher = bar_watch::InotifyWatcher::new(&watched_targets);
+                    watcher = bar_watch::InotifyWatcher::new(&bar_watch_targets(&watched));
                 }
-                dirty = true;
             }
         }
     }
@@ -454,45 +594,8 @@ fn cmd_bar(args: Args) -> Result<i32> {
 #[cfg(not(target_os = "linux"))]
 fn cmd_bar(args: Args) -> Result<i32> {
     args.finish()?;
-    let mut out = std::io::stdout().lock();
-    let mut last_line = String::new();
-    let mut plates_dir = PathBuf::new();
-    cmd_bar_poll_loop(&mut out, &mut last_line, &mut plates_dir)
-}
-
-fn cmd_bar_poll_loop(
-    out: &mut impl Write,
-    last_line: &mut String,
-    plates_dir: &mut PathBuf,
-) -> Result<i32> {
-    let mut last_seen = None;
-    loop {
-        let now_today = today();
-        let targets = bar_watch_targets(plates_dir);
-        let seen = (
-            targets
-                .iter()
-                .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
-                .collect::<Vec<_>>(),
-            now_today,
-        );
-        if last_seen.as_ref() != Some(&seen) {
-            let loaded = Loaded::read();
-            if *plates_dir != loaded.plates_dir {
-                plates_dir.clone_from(&loaded.plates_dir);
-            } else {
-                last_seen = Some(seen);
-            }
-            let line = loaded.lamp(now_today).with_pango_tooltip().to_json_line();
-            if line != *last_line {
-                if !write_bar_line(out, &line)? {
-                    return Ok(0);
-                }
-                *last_line = line;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(350));
-    }
+    Bar::new(std::io::stdout().lock()).poll(None)?;
+    Ok(0)
 }
 
 fn cmd_toggle(mut args: Args) -> Result<i32> {
@@ -529,6 +632,15 @@ fn cmd_toggle(mut args: Args) -> Result<i32> {
     Ok(0)
 }
 
+fn cmd_hide(args: Args) -> Result<i32> {
+    args.finish()?;
+    // Without a board there is no drawer to close.
+    if let Ok(mut sock) = UnixStream::connect(paths::board_socket()) {
+        writeln!(sock, "{}", json!({ "cmd": "hide" }))?;
+    }
+    Ok(0)
+}
+
 fn cmd_apply(mut args: Args) -> Result<i32> {
     let date = match args.value("--date")? {
         Some(s) => NaiveDate::parse_from_str(&s, "%Y-%m-%d")
@@ -545,7 +657,7 @@ fn cmd_apply(mut args: Args) -> Result<i32> {
     if let Some(name) = &theme_ovr {
         ThemePreset::parse(name, desk.cfg.custom_bg.as_deref())?;
     }
-    let opts = ApplyOpts { date, theme: theme_ovr.as_deref(), show_card, dry_run };
+    let opts = ApplyOpts { theme: theme_ovr.as_deref(), show_card, dry_run, ..ApplyOpts::on(date) };
     if let Some(id) = plate_ovr {
         if desk.almanac.get(&id).is_none() {
             bail!("unknown plate `{id}`");
@@ -610,7 +722,8 @@ fn cmd_pin(mut args: Args) -> Result<i32> {
         }
         desk.state.ensure_unflagged(&id)?;
         let date = today();
-        apply_plate(&desk, &id, &ApplyOpts::on(date), |st| {
+        let opts = ApplyOpts { trust_command: true, ..ApplyOpts::on(date) };
+        apply_plate(&desk, &id, &opts, |st| {
             st.pinned_plate = Some(id.clone());
             st.record_applied(&id, date);
         })?;
@@ -752,6 +865,9 @@ fn cmd_bias(mut args: Args) -> Result<i32> {
         Ok(())
     })?;
     out!("weight {} = {w}x", cat.slug());
+    if w == 2 {
+        out!("(2x counts only on days without a plate of their own)");
+    }
     Ok(0)
 }
 
@@ -773,7 +889,7 @@ fn apply_look_override(
                 .as_deref()
                 .and_then(|d| d.parse().ok())
                 .unwrap_or_else(today);
-            is_current_render_fresh(desk, plate, date, theme, show_card)
+            already_shown(desk, plate, date, theme, show_card, true)
         }
         None => desk.state.last_error.is_none(),
     };
@@ -799,6 +915,8 @@ fn cmd_theme(mut args: Args) -> Result<i32> {
     let desk = Desk::take_turn()?;
     let chosen = match raw.as_str() {
         "default" => None,
+        // Kept by name, so it goes on following the suite.
+        name if name.eq_ignore_ascii_case(SUITE_THEME) => Some(SUITE_THEME.to_string()),
         name => Some(ThemePreset::parse(name, desk.cfg.custom_bg.as_deref())?.name()),
     };
     let shown = chosen.clone().unwrap_or_else(|| desk.cfg.theme.clone());
@@ -940,13 +1058,18 @@ fn cmd_trace(mut args: Args) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_status(args: Args) -> Result<i32> {
+fn cmd_status(mut args: Args) -> Result<i32> {
+    let json_out = args.flag("--json");
     args.finish()?;
+    if json_out {
+        return status_json();
+    }
     let (cfg, almanac, state) = load_ctx()?;
-    let lamp = Lamp::build(Some(&almanac), &state, &cfg, today());
-    out!("{}", lamp.tooltip);
+    let stock = state.stock(&almanac);
+    let loaded = Loaded::read();
+    out!("{}", loaded.lamp(Moment::now(&cfg)).tooltip);
     out!(
-        "theme: {} | card: {} | plates_dir: {} | flagged: {} | seen: {}/{}",
+        "theme: {} | card: {} | plates_dir: {} | flagged: {} | seen: {}/{} | ready: {stock}",
         active_theme(&cfg, &state, None)?.name(),
         active_show_card(&cfg, &state, false),
         almanac.dir.display(),
@@ -955,6 +1078,55 @@ fn cmd_status(args: Args) -> Result<i32> {
         almanac.plates.len()
     );
     Ok(0)
+}
+
+/// Everything `status` knows, for scripts and the rest of the suite. A setup
+/// that can't be read is reported in `errors`, with exit code 1.
+fn status_json() -> Result<i32> {
+    let loaded = Loaded::read();
+    let Loaded { cfg, state, errors, .. } = &loaded;
+    let now = Moment::now(cfg);
+    let lamp = loaded.lamp(now);
+    let almanac = loaded.almanac.as_deref();
+    let plate = almanac.and_then(|a| a.get(state.current_plate.as_deref()?));
+    let backend = match desk::backend(cfg) {
+        WallpaperBackend::Builtin => "builtin",
+        _ => "command",
+    };
+    let status = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "lamp": { "class": lamp.class, "text": lamp.text, "tooltip": lamp.tooltip },
+        "plate": plate.map(|p| json!({
+            "id": p.id,
+            "number": p.number,
+            "latin": p.latin,
+            "common": p.common,
+            "family": p.family,
+            "category": p.category.slug(),
+        })),
+        "date": state.current_date,
+        "stale": state.stale_since(now.today, now.late).is_some(),
+        "pinned": state.pinned_plate,
+        "theme": state.theme_name(cfg),
+        "card": active_show_card(cfg, state, false),
+        "wallpaper": {
+            "backend": backend,
+            "daemon": desk::daemon_listening(),
+            "image": paths::last_render_png(),
+        },
+        "plates": {
+            "dir": loaded.plates_dir,
+            "total": almanac.map(|a| a.plates.len()),
+            "ready": almanac.map(|a| state.stock(a)),
+            "seen": state.seen.len(),
+            "flagged": state.flagged.keys().collect::<Vec<_>>(),
+        },
+        "last_error": state.last_error,
+        "errors": errors,
+        "warnings": cfg.warnings,
+    });
+    out!("{}", serde_json::to_string_pretty(&status)?);
+    Ok(i32::from(!errors.is_empty()))
 }
 
 fn cmd_list(mut args: Args) -> Result<i32> {
@@ -1036,7 +1208,7 @@ fn cmd_stock_check(mut args: Args) -> Result<i32> {
     let (cfg, almanac, state) = load_ctx()?;
     let min_days = min_days.unwrap_or(cfg.min_stock_days);
     state.stock_check(&almanac, min_days, cfg.cycle).map_err(|reason| anyhow!(reason))?;
-    out!("ok: {} unseen plates ready (minimum: {min_days})", state.unseen_count(&almanac));
+    out!("ok: {} plates ready (minimum: {min_days})", state.stock(&almanac));
     Ok(0)
 }
 
@@ -1067,61 +1239,68 @@ fn cmd_doctor(args: Args) -> Result<i32> {
         std::env::var_os("PATH")
             .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(exe))))
     };
-    let word = |ok: bool| if ok { "ok" } else { "MISSING" };
-    let has_potrace = on_path("potrace");
-    let env_cmd = std::env::var("DAYPRESS_APPLY_CMD").ok().filter(|c| !c.trim().is_empty());
-    let linux_wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let backend = loaded.cfg.resolved_backend(env_cmd.as_deref(), linux_wayland);
-    let apply_cmd = env_cmd.unwrap_or(loaded.cfg.apply_cmd.clone());
-    let cmd_exe = apply_cmd.split_whitespace().next().unwrap_or_default().to_string();
-    let needs_cmd = backend == WallpaperBackend::Command;
-    let has_cmd = !cmd_exe.is_empty() && (cmd_exe == "true" || on_path(&cmd_exe));
-    let daemon_ok = wallpaper::daemon_alive();
-    let has_fonts = render::has_fonts();
+    let cfg = &loaded.cfg;
+    let backend = desk::backend(cfg);
+    let mut failed = false;
+    // `lamproom doctor` reads the first word of each line.
+    let mut check = |ok: bool, name: &str, good: &str, bad: &str| {
+        failed |= !ok;
+        if ok {
+            out!("ok   {name}: {good}");
+        } else {
+            out!("fail {name}: {bad}");
+        }
+    };
+
+    for e in &loaded.errors {
+        check(false, "setup", "", e);
+    }
+    match &loaded.almanac {
+        Some(a) => check(true, "almanac", &format!("{} plates", a.plates.len()), ""),
+        None => check(false, "almanac", "", "could not be read"),
+    }
+    if backend == WallpaperBackend::Builtin {
+        check(
+            wallpaper::daemon_alive(),
+            "wallpaper",
+            "built-in daemon running",
+            "built-in daemon not running; systemctl --user enable --now daypress.service",
+        );
+    } else {
+        let apply_cmd = desk::env_apply_cmd().unwrap_or_else(|| cfg.apply_cmd.clone());
+        let exe = apply_cmd.split_whitespace().next().unwrap_or_default();
+        let found = exe == "true" || on_path(exe);
+        check(found, "wallpaper", &format!("apply_cmd runs {exe}"), &format!("{exe} not found"));
+    }
+    if let Some(e) = &loaded.state.last_error {
+        check(false, "last apply", "", &e.replace('\n', " "));
+    }
+    let now = Moment::now(cfg);
+    if let Some(shown) = loaded.state.stale_since(now.today, now.late) {
+        let bad = format!("still the plate of {shown}; schedule `daypress apply` daily");
+        check(false, "today's plate", "", &bad);
+    }
+    check(render::has_fonts(), "fonts", "found", "none found for the species card");
     let has_board = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("daypress-board")))
         .is_some_and(|p| p.is_file());
-
-    out!("config:     {}", paths::config_file().display());
-    out!("state:      {}", paths::state_file().display());
-    out!("plates_dir: {}", loaded.plates_dir.display());
-    match &loaded.almanac {
-        Some(a) => out!("almanac:    ok ({} plates)", a.plates.len()),
-        None => out!("almanac:    FAIL"),
+    check(has_board, "drawer", "daypress-board installed", "daypress-board not found");
+    for w in &cfg.warnings {
+        out!("warn config: {w}");
     }
-    out!(
-        "potrace:    {}",
-        if has_potrace { "ok" } else { "info: not installed (only needed for daypress trace)" }
-    );
-    match backend {
-        WallpaperBackend::Builtin | WallpaperBackend::Auto => {
-            out!(
-                "wallpaper:  {}",
-                if daemon_ok {
-                    "ok (builtin daemon running)"
-                } else {
-                    "MISSING (builtin daemon not running; run systemctl --user enable --now daypress.service)"
-                }
-            );
-        }
-        WallpaperBackend::Command => {
-            out!("wallpaper:  {} (apply_cmd: {cmd_exe})", word(has_cmd));
-        }
+    out!("ok   version: {}", env!("CARGO_PKG_VERSION"));
+    out!("info config: {}", paths::config_file().display());
+    out!("info state: {}", paths::state_file().display());
+    out!("info plates: {}", loaded.plates_dir.display());
+    match bar_anchor::compositor() {
+        Some(name) => out!("info compositor: {name}"),
+        None => out!("info compositor: unknown; the drawer opens centered"),
     }
-    out!("fonts:      {}", word(has_fonts));
-    out!("board bin:  {}", word(has_board));
-    if let Some(e) = &loaded.state.last_error {
-        out!("last apply: FAIL ({e})");
+    if !on_path("potrace") {
+        out!("info potrace: not installed (only `daypress trace` needs it)");
     }
-    for e in &loaded.errors {
-        out!("FAIL:       {e}");
-    }
-
-    let backend_ok = if needs_cmd { has_cmd } else { daemon_ok };
-    let healthy =
-        loaded.errors.is_empty() && loaded.state.last_error.is_none() && has_fonts && backend_ok;
-    Ok(i32::from(!healthy))
+    Ok(i32::from(failed))
 }
 
 #[cfg(test)]
@@ -1156,6 +1335,8 @@ mod tests {
             "daemon",
             "toggle",
             "show",
+            "hide",
+            "restart",
             "apply",
             "next",
             "pin",
