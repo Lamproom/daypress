@@ -41,11 +41,11 @@ Set `version` in `Cargo.toml`, run `cargo update --workspace`, write the release
 ## The installed copy
 
 This desk runs the released package, `lamproom-daypress-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`.
+`lamproom-release` (`~/Sites/bar-anchor/tools/release.sh`) updates the package
+and installs it here. By hand:
 
 ```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
 paru -Sy --pkgbuilds && paru -S lamproom-daypress-bin
 ```
 
