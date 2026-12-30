@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Writes docs/assets/hero.svg: the README's animated hero.
 
-A 19 second loop on the suite's desk, the same Tuesday afternoon every
+A 17 second loop on the suite's desk, the same Tuesday afternoon every
 Lamproom hero shows (Tue Nov 10, 14:32), under the real waybar. A click on
 the leaf opens the Daypress drawer on Today, which previews the day's pick;
 Calendar opens on November, showing November's dated plates;
 a click on Dec shows the dated December almanac with Dec 1's plate, and
 Apply Today puts it on the desk: the wallpaper fades from the desk's own
-gradient to the yew, as awww fades it. Back on Today, Paper regrades the
-plate in OKLCH to Warm Paper, and Pin holds it, so the leaf reads "pin" in
-amber. The drawer closes and the camera rises to the plate's Species Info
-Card on the desk.
+gradient to the yew, as the built-in daemon fades it. Back on Today, Pin
+holds it, so the leaf reads "pin" in amber. The drawer closes and the camera
+rises to the plate's Species Info Card on the desk.
 
 The bar, the drawer's look and the desk come from dot-files' herokit
 (docs/bar/herokit, beside this checkout; DOT_FILES=<dir> points elsewhere):
@@ -290,8 +289,6 @@ YEAR = 2026
 TODAY = (11, 10)  # the canonical desk's Tue Nov 10
 TABS = ["Today", "Calendar", "Catalog"]
 HINTS = [("1-3", "tabs"), ("n", "next"), ("p", "pin"), ("f", "flag"), ("c", "card"), ("Esc", "close")]
-THEMES = [("nord", "Nord"), ("nord0", "Nord 0"), ("gruvbox", "Gruvbox"), ("catppuccin", "Mocha"),
-          ("warm-paper", "Paper"), ("raw", "Raw")]
 CATS = ["conifer", "fern", "fungi", "cactus", "berry", "leaf"]  # Category::ALL
 CAT_LABEL = {"conifer": "Conifer", "fern": "Fern", "fungi": "Fungi", "cactus": "Cactus", "berry": "Berry",
              "leaf": "Bloom/Leaf"}
@@ -332,12 +329,12 @@ ICONS = {
 
 
 class Icon(ui.Widget):
-    """icons.rs category_icon: a `size` px drawing area in its category's
-    color (`.cat-fern`)."""
+    """icons.rs category_icon: a `size` px drawing area in the one quiet
+    color of `.cat-icon`."""
     node = "drawingarea"
 
     def __init__(self, cat, size=13, **kw):
-        super().__init__([f"cat-{cat}"], size=(size, size), **kw)
+        super().__init__(["cat-icon"], size=(size, size), **kw)
         self.cat, self.px = cat, size
 
     def draw_content(self, ctx, path, x, y, w, h):
@@ -359,18 +356,6 @@ def icon_defs() -> str:
         out.append(f'<symbol id="dpi-{cat}" viewBox="0 0 16 16" overflow="visible" stroke-linecap="round" '
                    f'stroke-linejoin="round">{"".join(body)}</symbol>')
     return "".join(out)
-
-
-class Dot(ui.Widget):
-    """icons.rs category_dot: a 7 px dot in its category's color."""
-    node = "drawingarea"
-
-    def __init__(self, cat, **kw):
-        super().__init__([f"cat-{cat}"], size=(7, 7), halign="center", **kw)
-
-    def draw_content(self, ctx, path, x, y, w, h):
-        c = ctx.look.style(*path).color.hex
-        ctx.out.append(f'<circle cx="{x + w / 2:.2f}" cy="{y + h / 2:.2f}" r="{min(w, h) / 2:g}" fill="{c}"/>')
 
 
 class Picture(ui.Widget):
@@ -577,19 +562,17 @@ def today(d: Desk):
                               size=(362, 204))], 0, "preview-frame")
     titles = kit.VBox([Serif(p["latin"], "species-latin", ellipsize=True),
                        ellipsized(f'{p["common"]} - {p["family"]}', "species-common")], 1, hexpand=True)
-    badge = kit.HBox([Icon(p["category"]), label(CAT_LABEL[p["category"]])], 4, "badge", valign="start")
+    badge = kit.HBox([Icon(p["category"]), label(CAT_LABEL[p["category"]])], 4, "k-badge k-plain", valign="start")
     card = kit.VBox([kit.HBox([titles, badge], 8),
                      label("IDENTIFICATION", "key-tag"), wrapped(p["id_key"], "species-meta"),
-                     label("FIELD NOTE", "key-tag"), wrapped(p["note"], "species-meta")], 6, "card")
+                     label("FIELD NOTE", "key-tag"), wrapped(p["note"], "species-meta")], 6, "k-card k-quiet")
     acts = kit.HBox([
         kit.Button("Next", spot="today:next"),
         kit.Button("Unpin" if d.pinned else "Pin", ["active"] if d.pinned else [], spot="today:pin"),
         kit.Button("Card On" if d.card else "Card Off", ["active"] if d.card else [], spot="today:card"),
         kit.Button("Flag", "stop", spot="today:flag"),
     ], 6, "actions", homogeneous=True)
-    themes = kit.HBox([kit.Button(name, ["pill"] + (["active"] if slug == d.theme else []), spot=f"today:theme:{slug}")
-                       for slug, name in THEMES], 4, homogeneous=True)
-    return [frame, card, acts, label("THEME PRESET", "section"), themes]
+    return [frame, card, acts]
 
 
 def calendar(d: Desk):
@@ -615,7 +598,7 @@ def calendar(d: Desk):
             cls.append("selected")
         if p is None:
             cls.append("empty-day")
-        mark = Dot(p["category"]) if p else label("-", "dim")
+        mark = Icon(p["category"], 10, halign="center") if p else label("-", "dim")
         num = label(str(day), "day-num", xalign=0.5)
         days.append(button(kit.VBox([num, mark], 1, halign="center"), cls, spot=f"day:{day}"))
     p = BY_SLOT.get(f"{d.month:02d}-{d.day:02d}")
@@ -627,12 +610,12 @@ def calendar(d: Desk):
             kit.HBox([kit.Button("Apply Today", spot="calendar:apply"), kit.Button("Pin", spot="calendar:pin")],
                      6, "actions"),
         ], 3, hexpand=True)
-        detail = kit.HBox([frame, info], 10, "card")
+        detail = kit.HBox([frame, info], 10, "k-card k-quiet")
     else:
         n = sum(d.month in q["months"] for q in ALMANAC.values())
         detail = kit.HBox([wrapped(f'{short} {d.day:02d}: no fixed plate assigned yet ({n} curated '
                                    f'{"plate matches" if n == 1 else "plates match"} {name}). '
-                                   "Seasonal picks rotate dynamically here.", "species-meta")], 10, "card")
+                                   "Seasonal picks rotate dynamically here.", "species-meta")], 10, "k-card k-quiet")
     return [grid(months, 4, 6, 6), label(f"{name.upper()} {YEAR} - {focus}", "section"), grid(days, 7, 4, 4), detail]
 
 
@@ -640,7 +623,7 @@ def catalog(d: Desk):
     """Board::render_catalog, on All, page one."""
     bias = []
     for cat in CATS:
-        segs = [kit.Button(f"{w}x", ["bias-seg"] + (["active"] if w == 1 else [])) for w in range(3)]
+        segs = [kit.Button(t, ["bias-seg"] + (["active"] if t == "On" else [])) for t in ("Off", "On")]
         bias.append(kit.HBox([Icon(cat), label("Leaf" if cat == "leaf" else CAT_LABEL[cat], "small", hexpand=True),
                               *segs], 4, "well bias-row"))
     filters = Flow([kit.Button(f, ["pill"] + (["active"] if f == "All" else []))
@@ -658,22 +641,16 @@ def catalog(d: Desk):
                          ellipsized(p["latin"], "species-common", max_chars=18), meta], 4)
         cards.append(kit.Button(body, ["tile", "plate-card"] + (["go"] if pid == d.current else []),
                                 spot=f"plate:{pid}"))
-    return [label("REPRESENTATION BIAS", "section"), grid(bias, 2, 6, 6), filters, head, grid(cards, 2, 8, 8)]
+    return [label("CATEGORIES SHOWN", "section"), grid(bias, 2, 6, 6), filters, head, grid(cards, 2, 8, 8)]
 
 
 def panel(d: Desk, tab: str) -> kit.Drawn:
     body = {"Today": today, "Calendar": calendar, "Catalog": catalog}[tab](d)
     scroll = Scroll(kit.VBox(body, 10))
-    kids = [header(d), kit.tabs(TABS, tab), scroll, kit.footer(hints=HINTS)]
-    # The drawer is as wide as its widest minimum: the six theme pills, as
-    # wide as the widest of them, make Today 412 px (stage.rs).
+    # kit::footer_hints: key caps and their verbs, in one line at this width.
+    foot = kit.HBox([kit.HBox([label(k, "key"), label(what)], 4) for k, what in HINTS], 8)
+    kids = [header(d), kit.tabs(TABS, tab), scroll, kit.VBox([foot], 0, "footer")]
     w = DRAWER_W
-    if tab == "Today":
-        ctx, path = ui.Ctx(LOOK), PANEL_PATH + ("scrolledwindow", "box", "box")
-        # GTK sizes a label in whole pixels.
-        pill = max(math.ceil(kit.Button(n, "pill").nat_w(ctx, path)) for _, n in THEMES)
-        st = LOOK.style(*PANEL_PATH)
-        w = max(w, 6 * pill + 5 * 4 + st.padding[1] + st.padding[3] + 2 * st.border[0])
     p = kit.Panel(LOOK, "daypress", w, kids, spacing=10)
     h = p.box.height(ui.Ctx(LOOK), (PANEL_PATH[0],), w)
     if h > MAX_H:
@@ -697,8 +674,7 @@ NOV10 = BY_SLOT["11-10"]["id"] if "11-10" in BY_SLOT else "cedrus-libani"
 FRESH = Desk(NOV10)
 DECEMBER = Desk(NOV10, month=12, day=1)
 APPLIED = Desk("taxus-baccata", current="taxus-baccata", month=12, day=1)
-PAPER = Desk("taxus-baccata", "warm-paper", current="taxus-baccata", month=12, day=1)
-PINNED = Desk("taxus-baccata", "warm-paper", current="taxus-baccata", pinned=True, month=12, day=1)
+PINNED = Desk("taxus-baccata", current="taxus-baccata", pinned=True, month=12, day=1)
 
 def standalone(d: Desk, tab: str) -> kit.Drawn:
     """A look that carries its own plates and faces, for dot-files' tour
@@ -717,7 +693,6 @@ PANELS = {
     "december": lambda: standalone(DECEMBER, "Calendar"),
     "catalog": lambda: standalone(FRESH, "Catalog"),
     "applied": lambda: standalone(APPLIED, "Today"),
-    "paper": lambda: standalone(PAPER, "Today"),
     "pinned": lambda: standalone(PINNED, "Today"),
 }
 
@@ -731,7 +706,7 @@ def drawn(tab: str) -> kit.Drawn:
 def draw_drawer(tab: str):
     """(svg, height, spots) of drawn(tab), spots as (x, y, w, h) in the
     drawer's own coordinates: tab:<name>, today:<next|pin|card|flag>,
-    today:theme:<slug>, month:<mon>, day:<n>, calendar:<apply|pin>."""
+    month:<mon>, day:<n>, calendar:<apply|pin>."""
     d = drawn(tab)
     return d.svg, d.h, d.spots
 
@@ -749,32 +724,31 @@ def center(spot):
 from bar import H as DESK_H, W as DESK_W  # noqa: E402
 from svgkit import at  # noqa: E402
 
-T = 19.0  # loop seconds
+T = 17.2  # loop seconds
 HOVER = 0.5  # the arrow slides the desk drawer out, where a quiet leaf waits
 CLICK_LAMP, OPEN = 1.3, 1.38
 CLICK_CAL = 2.8
 CLICK_DEC = 4.4
 CLICK_APPLY = 6.0
 CLICK_TODAY = 8.0
-CLICK_PAPER = 9.6
-CLICK_PIN = 11.4
-CLICK_OUT = 13.0
+CLICK_PIN = 9.6
+CLICK_OUT = 11.2
 LAG = 0.25  # a click runs a `daypress` command, which renders the plate
-FADE = 2.0  # awww's fade (the default apply_cmd)
-RISE = 13.5  # the camera rises to the card on the desk
-BACK = 16.6  # and comes back down
-UNPIN_AT = 15.0  # the loop's seam, out of sight: the pin and the plate go
-CLEAR = 17.8
+FADE = 2.0  # the daemon's fade (wallpaper.rs DEFAULT_FADE_MS)
+RISE = 11.7  # the camera rises to the card on the desk
+BACK = 14.8  # and comes back down
+UNPIN_AT = 13.2  # the loop's seam, out of sight: the pin and the plate go
+CLEAR = 16.0
 STILL = 9.0  # reduced motion: Today with the yew on the desk
 
 ALT = (
     "A dark desktop under a floating Gantry bar of frosted pills. The arrow in the bar slides out the quiet "
     "lamps, and a click on the dim leaf among them opens the Daypress drawer on Today: a preview of the day's plate, Mycena leaiana, with its Species Info "
-    "Card, the specimen's identification and field note, Next, Pin, Card On and Flag, and six theme presets. "
+    "Card, the specimen's identification and field note, and Next, Pin, Card On and Flag. "
     "Calendar shows twelve themed months, showing November's dated plates; a "
     "click on Dec shows December's dated plates with Dec 1's English yew, and Apply Today fades the desktop "
-    "from its plain gradient to the yew plate. Back on Today, Paper regrades the plate to warm paper on the "
-    "drawer and the desktop alike, and Pin brings the leaf out into the bar, amber with the word pin. The drawer closes and the "
+    "from its plain gradient to the yew plate. Back on Today, Pin "
+    "brings the leaf out into the bar, amber with the word pin. The drawer closes and the "
     "view rises to the plate's card on the desktop."
 )
 
@@ -796,7 +770,6 @@ hero.view(VIEW, BACK)
 # `daypress apply` renders it at the desk's size, with the day on its card.
 DATE = "NOV 10 - NO. 001"
 APPLY = CLICK_APPLY + LAG
-REGRADE = CLICK_PAPER + LAG
 
 
 def wallpaper(theme, spans):
@@ -816,7 +789,7 @@ def fade_points(spans):
 # The drawer (computed first so plate_defs includes every rendered specimen).
 fresh, cal, dec = look(FRESH, "Today"), look(FRESH, "Calendar"), look(DECEMBER, "Calendar")
 dec_applied, applied = look(APPLIED, "Calendar"), look(APPLIED, "Today")
-paper, pinned = look(PAPER, "Today"), look(PINNED, "Today")
+pinned = look(PINNED, "Today")
 all_plates = (
     {"taxus-baccata"}
     | fresh.plates
@@ -824,19 +797,17 @@ all_plates = (
     | dec.plates
     | dec_applied.plates
     | applied.plates
-    | paper.plates
     | pinned.plates
 )
 hero.svg.add(plate_defs(all_plates, icon_defs()))
-wallpaper("nord", [(APPLY, REGRADE + FADE)])
-wallpaper("warm-paper", [(REGRADE, CLEAR)])
+wallpaper("nord", [(APPLY, CLEAR)])
 drawer = hero.panel("custom/daypress", [
     (0.0, fresh), (CLICK_CAL + 0.05, cal), (CLICK_DEC + 0.05, dec), (APPLY, dec_applied),
-    (CLICK_TODAY + 0.05, applied), (REGRADE, paper), (CLICK_PIN + LAG, pinned)], OPEN, CLICK_OUT + 0.05)
+    (CLICK_TODAY + 0.05, applied), (CLICK_PIN + LAG, pinned)], OPEN, CLICK_OUT + 0.05)
 hero.hover(HOVER, "custom/desk-handle")
 hero.click(CLICK_LAMP, "custom/daypress")
 for t, spot in [(CLICK_CAL, "tab:calendar"), (CLICK_DEC, "month:dec"), (CLICK_APPLY, "calendar:apply"),
-                (CLICK_TODAY, "tab:today"), (CLICK_PAPER, "today:theme:warm-paper"), (CLICK_PIN, "today:pin")]:
+                (CLICK_TODAY, "tab:today"), (CLICK_PIN, "today:pin")]:
     hero.click(t, drawer.point(spot, t))
     hero.press(drawer, spot, t)
 hero.click(CLICK_OUT, (820, 640))

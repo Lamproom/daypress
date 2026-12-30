@@ -5,7 +5,7 @@ Daily vector botanical wallpapers for Wayland (built-in `zwlr-layer-shell-v1` da
 ## Crates
 
 - `daypress-core`: config, XDG paths, 12-month almanac & category weights, selection state, OKLCH grader, SVG species card compositor + `resvg` rasterizer, native de-matting tracer, Waybar lamp + bar layout reader. No Wayland/GTK4.
-- `daypress`: single CLI, built-in Wayland wallpaper daemon, and Waybar module (`daemon`, `bar`, `toggle`, `show`, `apply`, `next`, `pin`, `ban`, `unban`, `pick`, `unpick`, `bias`, `theme`, `card`, `render`, `trace`, `status`, `list`, `calendar`, `stock-check`, `doctor`).
+- `daypress`: single CLI, built-in Wayland wallpaper daemon, and Waybar module (`daemon`, `bar`, `toggle`, `show`, `apply`, `next`, `pin`, `ban`, `unban`, `pick`, `unpick`, `bias`, `theme`, `card`, `render`, `trace`, `status`, `list`, `calendar`, `stock-check`, `hide`, `restart`, `doctor`).
 - `daypress-board`: Linux GTK4 + `gtk4-layer-shell` drawer anchored via `bar-anchor`, with headless Broadway screenshot support (`GDK_BACKEND=broadway daypress-board --shot out.png [today|calendar|catalog]`).
 
 ## Build and test
@@ -23,6 +23,7 @@ Set all of these to test without touching the live desktop setup:
 
 - `DAYPRESS_CONFIG_DIR`, `DAYPRESS_STATE_DIR`, `DAYPRESS_CACHE_DIR` (`current.png` lands here), `DAYPRESS_PLATES_DIR`
 - `DAYPRESS_RUNTIME_DIR`: keep the path short (it holds a socket). While it is set the board leaves other apps' drawers alone.
+- `BAR_ANCHOR_STATE_DIR`: where the suite's `theme.json` is; the default theme `lamproom` follows it
 - `DAYPRESS_APPLY_CMD=true`: overrides `apply_cmd` and selects command mode, so the daemon and external tools never run
 
 `crates/daypress/tests/cli.rs` drives the CLI this way and `tools/board-shots.sh <bin dir> [out dir]` draws the drawer.

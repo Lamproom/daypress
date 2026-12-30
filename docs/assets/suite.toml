@@ -10,7 +10,7 @@ module = "custom/daypress"
 # "Daypress for <purpose>" in the README's list of the suite.
 purpose = "the daily botanical wallpaper"
 # The "In the bar" cell of the suite table.
-lamp = "The leaf in the quiet drawer: dim while active, promoted in amber while pinned or low stock, red on error"
+lamp = "The leaf in the quiet drawer: dim while active, amber while pinned or low on plates, orange when the wallpaper is out of date, red on error"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [
@@ -27,6 +27,7 @@ stow = ""
 package = "lamproom-daypress-bin"
 # Run once after the package is installed and its stow package is linked.
 setup = [
+  "systemctl --user enable --now daypress.service",
   "daypress apply",
 ]
 # Run after installing to check the setup.
