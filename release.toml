@@ -1,5 +1,8 @@
 name = "daypress"
 bins = ["daypress", "daypress-board"]
 build_args = ["-p", "daypress", "-p", "daypress-board"]
+windows_bins = ["daypress"]
+windows_build_args = ["-p", "daypress"]
+windows_archive = "zip"
 include = ["plates", "packaging/systemd"]
 notes_file = "docs/releases/{version}.md"

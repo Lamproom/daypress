@@ -11,6 +11,9 @@ export DAYPRESS_CONFIG_DIR="$work/config" DAYPRESS_STATE_DIR="$work/state" \
   DAYPRESS_RUNTIME_DIR="$work/run" DAYPRESS_CACHE_DIR="$work/cache" \
   DAYPRESS_PLATES_DIR="$root/plates" DAYPRESS_APPLY_CMD=true BAR_ANCHOR_STATE_DIR="$work/suite" \
   BAR_ANCHOR_CONFIG="${SHOTS_BAR_CONFIG:-$work/bar-anchor.toml}"
+if [[ -n ${BAR_ANCHOR_STYLE:-} ]]; then
+  export BAR_ANCHOR_STYLE
+fi
 export GDK_BACKEND=broadway BROADWAY_DISPLAY=:19
 unset WAYLAND_DISPLAY DISPLAY
 gtk4-broadwayd :19 >"$work/broadwayd.log" 2>&1 &

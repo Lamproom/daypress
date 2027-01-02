@@ -18,8 +18,12 @@ use daypress_core::render::{self, options_from_config};
 use daypress_core::state::{State, mm_dd_key};
 use daypress_core::trace::{TraceOptions, TracePreset, trace_file};
 use serde_json::json;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -137,24 +141,42 @@ fn active_show_card(cfg: &Config, state: &State, no_card_flag: bool) -> bool {
 }
 
 fn run_apply_command(apply_cmd: &str, png_path: &Path, timeout: Duration) -> Result<()> {
-    let quoted = format!("'{}'", png_path.to_string_lossy().replace('\'', "'\\''"));
-    let cmd_str = apply_cmd.replace("{path}", &quoted);
-    let mut child = Command::new("sh")
-        .args(["-c", &cmd_str])
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("running `{cmd_str}`"))?;
+    #[cfg(unix)]
+    let (cmd_str, mut child) = {
+        let quoted = format!("'{}'", png_path.to_string_lossy().replace('\'', "'\\''"));
+        let cmd_str = apply_cmd.replace("{path}", &quoted);
+        let child = Command::new("sh")
+            .args(["-c", &cmd_str])
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("running `{cmd_str}`"))?;
+        (cmd_str, child)
+    };
+    #[cfg(windows)]
+    let (cmd_str, mut child) = {
+        let quoted = format!("\"{}\"", png_path.to_string_lossy());
+        let cmd_str = apply_cmd.replace("{path}", &quoted);
+        let child = Command::new("cmd")
+            .args(["/C", &cmd_str])
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| format!("running `{cmd_str}`"))?;
+        (cmd_str, child)
+    };
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if started.elapsed() > timeout {
+            #[cfg(unix)]
             if let Ok(pid) = libc::pid_t::try_from(child.id()) {
                 // SAFETY: the child leads its own group and has not been reaped.
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
             }
+            #[cfg(not(unix))]
+            let _ = child.kill();
             let _ = child.wait();
             bail!("apply command took over {}s: `{cmd_str}`", timeout.as_secs());
         }
@@ -167,6 +189,7 @@ fn run_apply_command(apply_cmd: &str, png_path: &Path, timeout: Duration) -> Res
 }
 
 fn notify_board_refresh() {
+    #[cfg(unix)]
     if let Ok(mut s) = UnixStream::connect(paths::board_socket()) {
         let _ = writeln!(s, "{{\"cmd\":\"refresh\"}}");
     }
@@ -324,8 +347,12 @@ fn already_shown(
     if desk::backend(&desk.cfg) != WallpaperBackend::Builtin {
         return trust_command;
     }
-    let stamp = render_stamp(desk, plate, &date_label_for(plate, date), theme, show_card);
-    wallpaper::shown_stamp().is_some_and(|s| s == stamp)
+    if cfg!(target_os = "linux") {
+        let stamp = render_stamp(desk, plate, &date_label_for(plate, date), theme, show_card);
+        wallpaper::shown_stamp().is_some_and(|s| s == stamp)
+    } else {
+        trust_command
+    }
 }
 
 /// Run `replace`, which writes and applies `png`, and put the old image back
@@ -367,7 +394,7 @@ fn put_on_desktop(desk: &Desk, plate_id: &str, opts: &ApplyOpts<'_>) -> Result<P
         render::render_to_cache_file(&raw_svg, plate, &r_opts, &out)?;
         match desk::backend(cfg) {
             WallpaperBackend::Builtin => {
-                wallpaper::apply_via_daemon(&out, wallpaper::DEFAULT_FADE_MS, &stamp)
+                wallpaper::apply_builtin(&out, wallpaper::DEFAULT_FADE_MS, &stamp)
             }
             WallpaperBackend::Command | WallpaperBackend::Auto => {
                 let env = desk::env_apply_cmd();
@@ -460,6 +487,7 @@ fn write_bar_line(out: &mut impl Write, line: &str) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn bar_watch_targets(plates_dir: &Path) -> Vec<PathBuf> {
     let mut files = vec![paths::state_file(), paths::config_file(), paths::daemon_socket()];
     if !plates_dir.as_os_str().is_empty() {
@@ -598,6 +626,7 @@ fn cmd_bar(args: Args) -> Result<i32> {
     Ok(0)
 }
 
+#[cfg(unix)]
 fn cmd_toggle(mut args: Args) -> Result<i32> {
     let center = args.flag("--center");
     let cmd_name = args.command.clone();
@@ -632,6 +661,14 @@ fn cmd_toggle(mut args: Args) -> Result<i32> {
     Ok(0)
 }
 
+#[cfg(not(unix))]
+fn cmd_toggle(mut args: Args) -> Result<i32> {
+    let _ = args.flag("--center");
+    args.finish()?;
+    bail!("daypress-board drawer is only supported on Linux Wayland");
+}
+
+#[cfg(unix)]
 fn cmd_hide(args: Args) -> Result<i32> {
     args.finish()?;
     // Without a board there is no drawer to close.
@@ -639,6 +676,12 @@ fn cmd_hide(args: Args) -> Result<i32> {
         writeln!(sock, "{}", json!({ "cmd": "hide" }))?;
     }
     Ok(0)
+}
+
+#[cfg(not(unix))]
+fn cmd_hide(args: Args) -> Result<i32> {
+    args.finish()?;
+    bail!("daypress-board drawer is only supported on Linux Wayland");
 }
 
 fn cmd_apply(mut args: Args) -> Result<i32> {
@@ -1220,17 +1263,15 @@ fn cmd_doctor(args: Args) -> Result<i32> {
             return false;
         }
         let is_exec = |p: &Path| {
-            if !p.is_file() {
-                return false;
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                p.is_file()
+                    && std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
             }
             #[cfg(not(unix))]
             {
-                true
+                p.is_file()
             }
         };
         if exe.contains('/') {
@@ -1260,12 +1301,24 @@ fn cmd_doctor(args: Args) -> Result<i32> {
         None => check(false, "almanac", "", "could not be read"),
     }
     if backend == WallpaperBackend::Builtin {
+        #[cfg(target_os = "linux")]
         check(
             wallpaper::daemon_alive(),
             "wallpaper",
             "built-in daemon running",
             "built-in daemon not running; systemctl --user enable --now daypress.service",
         );
+        #[cfg(target_os = "windows")]
+        check(true, "wallpaper", "native Windows SystemParametersInfoW backend", "");
+        #[cfg(target_os = "macos")]
+        check(
+            on_path("osascript"),
+            "wallpaper",
+            "native macOS osascript backend",
+            "osascript not found",
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        check(false, "wallpaper", "", "no native backend on this platform");
     } else {
         let apply_cmd = desk::env_apply_cmd().unwrap_or_else(|| cfg.apply_cmd.clone());
         let exe = apply_cmd.split_whitespace().next().unwrap_or_default();
@@ -1307,6 +1360,7 @@ fn cmd_doctor(args: Args) -> Result<i32> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn the_apply_command_reports_failure_and_never_hangs() {
         let png = Path::new("/tmp/it's here.png");

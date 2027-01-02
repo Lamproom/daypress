@@ -93,6 +93,8 @@ fn mtime(path: &std::path::Path) -> Option<SystemTime> {
 pub struct Board {
     /// The window, its placement, the open motion and the click outside.
     drawer: Rc<Drawer>,
+    #[cfg(test)]
+    panel: gtk::Box,
     runner: Runner,
     raster: RasterPool,
     loaded_cache: RefCell<LoadedCache>,
@@ -155,7 +157,8 @@ impl Board {
         header.lamp.set_text(LEAF);
         header.set_sub("Daily botanical plates");
         let notice = Notice::new();
-        let tabs = Tabs::new(&Tab::ALL, false);
+        let tabs = Tabs::new(&Tab::ALL, true);
+        tabs.set_compact(true);
         tabs.select(Tab::Today);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -202,6 +205,8 @@ impl Board {
         let today = Local::now().date_naive();
         let d = Rc::new(Self {
             drawer,
+            #[cfg(test)]
+            panel,
             raster: RasterPool::new(tx.clone()),
             runner: Runner::new(tx),
             loaded_cache: RefCell::new(LoadedCache::new()),
@@ -940,11 +945,7 @@ impl Board {
         self.content.append(&bias_grid);
 
         // Filter bar
-        let fwrap = gtk::FlowBox::new();
-        fwrap.set_selection_mode(gtk::SelectionMode::None);
-        fwrap.set_column_spacing(4);
-        fwrap.set_row_spacing(4);
-        fwrap.set_max_children_per_line(6);
+        let fwrap = kit::WrapBox::new(4, 4);
 
         let cur_filter = self.filter.get();
         let mut filters = vec![CatFilter::All];
@@ -968,7 +969,7 @@ impl Board {
                     d.render();
                 }
             });
-            fwrap.insert(&b, -1);
+            fwrap.append(&b);
         }
         self.content.append(&fwrap);
 
@@ -1116,5 +1117,75 @@ impl Board {
     pub fn quit(&self, app: &gtk::Application) {
         self.raster.shutdown();
         self.drawer.quit(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stylesheet_has_no_hex_colors() {
+        assert_eq!(
+            kit::has_hex_color(include_str!("style.css")),
+            None,
+            "style.css must use only @ba_* tokens"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let done = Rc::new(Cell::new(false));
+            let d = done.clone();
+            glib::timeout_add_local_once(Duration::from_millis(ms), move || d.set(true));
+            while !done.get() {
+                ctx.iteration(true);
+            }
+        };
+        let Some(display) = gdk::Display::default() else { return };
+        for (scale_name, scale, is_large) in [
+            ("default", bar_anchor::config::Scale::Default, false),
+            ("large", bar_anchor::config::Scale::Large, true),
+        ] {
+            let bcfg =
+                bar_anchor::config::Config { scale, ..bar_anchor::config::Config::default() };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
+                );
+            }
+            let (tx, _rx) = async_channel::unbounded();
+            let d = Board::new(&app, tx, true);
+            if is_large {
+                d.drawer.window().add_css_class("scale-large");
+            }
+            d.open(None);
+            let cap = bcfg.effective_width(MIN_DRAWER_WIDTH as f64).round() as i32;
+            let floor = kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            for tab in [Tab::Today, Tab::Calendar, Tab::Catalog] {
+                d.set_tab(tab);
+                pump(40);
+                let label = format!("{scale_name}/{tab:?}");
+                kit::assert_width_fit(&d.panel, cap, &label);
+                kit::assert_font_floor(&d.panel, floor, &label);
+            }
+            d.raster.shutdown();
+            d.drawer.window().destroy();
+            if is_large {
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
+        }
     }
 }

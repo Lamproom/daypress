@@ -181,7 +181,9 @@ fn flagged_plates_cannot_be_put_back_by_name() {
     d.ok(&["unban", "ginkgo-biloba"]);
     d.ok(&["pin", "ginkgo-biloba"]);
     assert_eq!(d.state()["pinned_plate"], "ginkgo-biloba");
-    d.ok(&["pick", "taxus-baccata", "--day=01-02"]);
+    let tomorrow =
+        chrono::Local::now().date_naive().succ_opt().unwrap().format("%m-%d").to_string();
+    d.ok(&["pick", "taxus-baccata", &format!("--day={tomorrow}")]);
     assert_eq!(d.state()["pinned_plate"], "ginkgo-biloba", "another day's pick leaves the pin");
 }
 

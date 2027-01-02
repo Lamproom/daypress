@@ -1,14 +1,22 @@
-//! Built-in Wayland wallpaper daemon (`daypress daemon`) using
-//! `zwlr-layer-shell-v1` background surfaces and `wl_shm` with smooth
-//! linear alpha crossfades.
+//! Native wallpaper backends: built-in Wayland layer-shell daemon
+//! (`daypress daemon`) on Linux, `SystemParametersInfoW` on Windows, and
+//! `osascript` (System Events) on macOS.
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
+#[cfg(target_os = "linux")]
 use daypress_core::paths;
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// Default crossfade duration in milliseconds.
@@ -16,15 +24,162 @@ pub const DEFAULT_FADE_MS: u64 = 2000;
 
 /// The exit code of a daemon that found another one running (EX_TEMPFAIL).
 /// `packaging/systemd/daypress.service` names it in `RestartPreventExitStatus`.
+#[cfg(target_os = "linux")]
 pub const ALREADY_RUNNING: i32 = 75;
+
+/// Strips a Windows verbatim prefix (`\\?\UNC\` or `\\?\`) so
+/// `SystemParametersInfoW` accepts the path.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Deterministic stamped wallpaper filename so macOS `WallpaperAgent` sees a
+/// fresh path on every plate change.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_stamped_filename(stamp: &str, bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let src = if stamp.is_empty() { bytes } else { stamp.as_bytes() };
+    for &b in src {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("wallpaper-{hash:016x}.png")
+}
+
+/// Removes older `wallpaper-*.png` siblings in `dir`, keeping `keep`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn cleanup_old_macos_wallpapers(dir: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s != keep && s.starts_with("wallpaper-") && s.ends_with(".png") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Applies `png_path` using the platform's native wallpaper backend.
+pub fn apply_builtin(png_path: &Path, duration_ms: u64, stamp: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        apply_via_daemon(png_path, duration_ms, stamp)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (duration_ms, stamp);
+        apply_windows(png_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = duration_ms;
+        apply_macos(png_path, stamp)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (png_path, duration_ms, stamp);
+        Err(anyhow!("no native wallpaper backend on this platform; set `apply_cmd` in config.toml"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows(png_path: &Path) -> Result<()> {
+    use anyhow::Context;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SPI_SETDESKWALLPAPER: u32 = 0x0014;
+    const SPIF_UPDATEINIFILE: u32 = 0x0001;
+    const SPIF_SENDCHANGE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut u16,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+
+    let abs = std::path::absolute(png_path)
+        .with_context(|| format!("resolving {}", png_path.display()))?;
+    let clean = strip_verbatim_prefix(&abs.to_string_lossy());
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path kept alive across the call.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wide.as_mut_ptr(),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    };
+    if ok == 0 {
+        return Err(anyhow!(
+            "SystemParametersInfoW failed for `{clean}`: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos(png_path: &Path, stamp: &str) -> Result<()> {
+    use anyhow::Context;
+    use std::process::Command;
+
+    let abs = std::path::absolute(png_path)
+        .with_context(|| format!("resolving {}", png_path.display()))?;
+    let dir = abs.parent().ok_or_else(|| anyhow!("wallpaper path has no parent directory"))?;
+    let bytes = if stamp.is_empty() {
+        std::fs::read(&abs).with_context(|| format!("reading {}", abs.display()))?
+    } else {
+        Vec::new()
+    };
+    let name = macos_stamped_filename(stamp, &bytes);
+    let stamped = dir.join(&name);
+    if abs != stamped {
+        std::fs::copy(&abs, &stamped)
+            .with_context(|| format!("copying {} to {}", abs.display(), stamped.display()))?;
+    }
+    let out = Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "set imgPath to POSIX file (item 1 of argv)",
+            "-e",
+            "tell application \"System Events\" to tell every desktop to set picture to imgPath",
+            "-e",
+            "end run",
+            "--",
+        ])
+        .arg(&stamped)
+        .output()
+        .context("running osascript to set macOS wallpaper")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("osascript failed ({}): {}", out.status, stderr.trim()));
+    }
+    cleanup_old_macos_wallpapers(dir, &name);
+    Ok(())
+}
 
 /// The least time between two frames of a fade on a `w` x `h` output. Every
 /// frame blends the whole output on one thread, so one larger than 1440p gets
 /// half the frames rather than uneven ones.
 #[cfg(any(target_os = "linux", test))]
-fn frame_interval(w: u32, h: u32) -> Duration {
+fn frame_interval(w: u32, h: u32) -> std::time::Duration {
     let large = u64::from(w) * u64::from(h) > 2560 * 1440;
-    Duration::from_millis(if large { 30 } else { 13 })
+    std::time::Duration::from_millis(if large { 30 } else { 13 })
 }
 
 /// Scale-cover `src` RGBA pixels into a `dst_w x dst_h` XRGB8888 (little-endian BGRX) buffer.
@@ -123,13 +278,14 @@ pub fn blend_bgrx(prev: &[u8], curr: &[u8], dst: &mut [u8], alpha_q8: u32) {
 }
 
 /// Smoothstep easing on `t` in `0.0..=1.0`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub fn smoothstep(t: f32) -> f32 {
     let c = t.clamp(0.0, 1.0);
     c * c * (3.0 - 2.0 * c)
 }
 
 /// Send one JSON request line to `daypress daemon` and return the decoded reply.
+#[cfg(target_os = "linux")]
 pub fn request(msg: &Value, timeout: Duration) -> Result<Value> {
     let mut sock = UnixStream::connect(paths::daemon_socket())
         .with_context(|| format!("connecting to {}", paths::daemon_socket().display()))?;
@@ -144,6 +300,7 @@ pub fn request(msg: &Value, timeout: Duration) -> Result<Value> {
 }
 
 /// Check whether `daypress daemon` answers `ping`.
+#[cfg(target_os = "linux")]
 pub fn daemon_alive() -> bool {
     request(&json!({ "cmd": "ping" }), Duration::from_millis(500))
         .is_ok_and(|v| v["ok"].as_bool() == Some(true))
@@ -151,9 +308,15 @@ pub fn daemon_alive() -> bool {
 
 /// What the daemon says it has on the desktop: the stamp of the last image it
 /// was given. `None` without a daemon, or from one too old to say.
+#[cfg(target_os = "linux")]
 pub fn shown_stamp() -> Option<String> {
     let status = request(&json!({ "cmd": "status" }), Duration::from_secs(2)).ok()?;
     status["stamp"].as_str().map(str::to_owned)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn shown_stamp() -> Option<String> {
+    None
 }
 
 /// A connection the daemon keeps open for as long as it lives, so its end is
@@ -170,6 +333,7 @@ pub fn watch_daemon() -> Option<UnixStream> {
     (reply["ok"].as_bool() == Some(true)).then_some(sock)
 }
 
+#[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> bool {
     Command::new("systemctl")
         .arg("--user")
@@ -182,6 +346,7 @@ fn systemctl(args: &[&str]) -> bool {
 }
 
 /// Replace the running daemon, through its unit when systemd runs it.
+#[cfg(target_os = "linux")]
 pub fn restart_daemon() -> Result<()> {
     if !paths::is_isolated() && systemctl(&["is-active", "--quiet", "daypress.service"]) {
         if !systemctl(&["restart", "daypress.service"]) {
@@ -202,6 +367,12 @@ pub fn restart_daemon() -> Result<()> {
     ensure_daemon()
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn restart_daemon() -> Result<()> {
+    Err(anyhow!("daypress daemon is only supported on Linux Wayland"))
+}
+
+#[cfg(target_os = "linux")]
 fn wait_for_daemon() -> Result<()> {
     for _ in 0..60 {
         if daemon_alive() {
@@ -214,6 +385,7 @@ fn wait_for_daemon() -> Result<()> {
 
 /// Start `daypress daemon` when not running (preferring `daypress.service`
 /// outside isolated test runs), and wait until its socket answers.
+#[cfg(target_os = "linux")]
 pub fn ensure_daemon() -> Result<()> {
     if daemon_alive() {
         return Ok(());
@@ -269,6 +441,7 @@ pub fn ensure_daemon() -> Result<()> {
 
 /// Apply `png_path` via the built-in daemon, starting it if needed. `stamp`
 /// says what the image was drawn from, for [`shown_stamp`].
+#[cfg(target_os = "linux")]
 pub fn apply_via_daemon(png_path: &Path, duration_ms: u64, stamp: &str) -> Result<()> {
     ensure_daemon()?;
     let reply = request(
@@ -1028,8 +1201,41 @@ mod tests {
 
     #[test]
     fn large_outputs_fade_at_half_the_rate() {
-        assert!(frame_interval(2560, 1440) < Duration::from_millis(16), "every frame at 60 Hz");
+        assert!(
+            frame_interval(2560, 1440) < std::time::Duration::from_millis(16),
+            "every frame at 60 Hz"
+        );
         let uhd = frame_interval(3840, 2160);
-        assert!(uhd > Duration::from_millis(17) && uhd < Duration::from_millis(33));
+        assert!(
+            uhd > std::time::Duration::from_millis(17)
+                && uhd < std::time::Duration::from_millis(33)
+        );
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Users\n\bg.png"), r"C:\Users\n\bg.png");
+        assert_eq!(strip_verbatim_prefix(r"\\?\UNC\server\share\bg.png"), r"\\server\share\bg.png");
+        assert_eq!(strip_verbatim_prefix(r"C:\bg.png"), r"C:\bg.png");
+    }
+
+    #[test]
+    fn macos_stamped_names_and_cleanup() {
+        let a = macos_stamped_filename("stamp-a", b"");
+        let b = macos_stamped_filename("stamp-b", b"");
+        assert!(a.starts_with("wallpaper-") && a.ends_with(".png"));
+        assert_ne!(a, b);
+        assert_eq!(a, macos_stamped_filename("stamp-a", b""));
+        let dir = std::env::temp_dir().join(format!("daypress-macos-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&a), b"old").unwrap();
+        std::fs::write(dir.join(&b), b"new").unwrap();
+        std::fs::write(dir.join("other.png"), b"keep").unwrap();
+        cleanup_old_macos_wallpapers(&dir, &b);
+        assert!(!dir.join(&a).exists());
+        assert!(dir.join(&b).exists());
+        assert!(dir.join("other.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

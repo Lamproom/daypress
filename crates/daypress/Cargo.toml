@@ -18,8 +18,10 @@ anyhow.workspace = true
 bar-anchor.workspace = true
 chrono.workspace = true
 daypress-core = { path = "../daypress-core" }
-libc.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image.workspace = true

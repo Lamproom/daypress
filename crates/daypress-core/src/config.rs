@@ -50,11 +50,13 @@ pub const DEFAULT_APPLY_CMD: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WallpaperBackend {
-    /// Use the built-in Wayland layer-shell daemon on Linux unless `apply_cmd`
-    /// was customized or `DAYPRESS_APPLY_CMD` is set.
+    /// Use the native wallpaper backend on Linux Wayland (built-in daemon),
+    /// Windows (`SystemParametersInfoW`), and macOS (`osascript`), unless
+    /// `apply_cmd` was customized or `DAYPRESS_APPLY_CMD` is set.
     #[default]
     Auto,
-    /// Always apply via the built-in `daypress daemon` layer-shell surfaces.
+    /// Always apply via the native backend (`daypress daemon` on Linux,
+    /// `SystemParametersInfoW` on Windows, `osascript` on macOS).
     Builtin,
     /// Always run `apply_cmd`.
     Command,
@@ -154,7 +156,7 @@ impl Config {
     pub fn resolved_backend(
         &self,
         env_apply_cmd: Option<&str>,
-        linux_wayland: bool,
+        native_available: bool,
     ) -> WallpaperBackend {
         match self.backend {
             WallpaperBackend::Builtin => WallpaperBackend::Builtin,
@@ -162,7 +164,7 @@ impl Config {
             WallpaperBackend::Auto => {
                 let env_set = env_apply_cmd.is_some_and(|c| !c.trim().is_empty());
                 let custom_cmd = self.apply_cmd.trim() != DEFAULT_APPLY_CMD;
-                if !env_set && !custom_cmd && linux_wayland {
+                if !env_set && !custom_cmd && native_available {
                     WallpaperBackend::Builtin
                 } else {
                     WallpaperBackend::Command
